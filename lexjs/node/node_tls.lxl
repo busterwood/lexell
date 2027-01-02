@@ -1,0 +1,742 @@
+// node_tls: Node.js `node:tls` backed by Lexell's pure-Lexell sans-IO
+// `tls_msg.TlsSessionCore` + `x509` over non-blocking `node:net` sockets.
+// Zero OpenSSL dependency! All engines live in `percell_keys.NODE_TLS_STATE`
+// and are torn down cleanly in `clearTlsState()` for zero LXL_CHECK leaks.
+
+import "strings"
+import "percell"
+import "percell_keys"
+import "x509"
+import "tls_msg" as tm
+import "./node_bridge"
+import "./node_env"
+import "./node_buffer"
+import "./node_stream"
+import "./node_net"
+import "./node_dns"
+
+// ---------------------------------------------------------------- Engine Slot Store (percell)
+
+const TLS_ST_HANDSHAKE: int = 0
+const TLS_ST_OPEN: int      = 1
+const TLS_ST_SHUT: int      = 2
+const TLS_ST_FAILED: int    = 3
+
+type TlsSlot = record {
+    alive: bool
+    isServer: bool
+    rejectUnauthorized: bool
+    state: int
+    core: tm.TlsSessionCore
+}
+
+type TlsState = record {
+    slots: []TlsSlot
+    free: []int
+}
+
+fn emptyTlsState(): []TlsState { return [] }
+
+fn withTlsState(f: &fn(mut &TlsState)) {
+    percell.with[[]TlsState](percell_keys.NODE_TLS_STATE, emptyTlsState, fn(slot: mut &[]TlsState) {
+        if len(slot) == 0 {
+            append(mut &slot, TlsState{slots: [], free: []})
+        }
+        f(mut &slot[0])
+    })
+}
+
+pub fn clearTlsState() {
+    percell.clear[[]TlsState](percell_keys.NODE_TLS_STATE)
+}
+
+fn readPemInput(vm: mut &node_bridge.Vm, v: node_bridge.JsVal): str {
+    if node_bridge.isUndef(v) || node_bridge.isNull(v) { return "" }
+    match node_bridge.rawByteView(vm, v) {
+        Some(rv) {
+            let n = rv.byteLength
+            if n <= 0 { return "" }
+            var b = array(n, byte(0))
+            node_bridge.memcpyAddr(node_bridge.bytesAddr(&b), rv.viewAddr(), n)
+            return strFromBytes(&b)
+        }
+        None {}
+    }
+    if node_bridge.isStr(v) { return node_bridge.valToStr(vm, v) }
+    return ""
+}
+
+fn readBytesArg(vm: mut &node_bridge.Vm, v: node_bridge.JsVal): []byte {
+    match node_bridge.rawByteView(vm, v) {
+        Some(rv) {
+            let n = rv.byteLength
+            if n <= 0 { return [] }
+            var b = array(n, byte(0))
+            node_bridge.memcpyAddr(node_bridge.bytesAddr(&b), rv.viewAddr(), n)
+            return b
+        }
+        None {}
+    }
+    if node_bridge.isStr(v) {
+        let s = node_bridge.valToStr(vm, v)
+        return strToBytes(&s)
+    }
+    return []
+}
+
+fn bufferFromBytes(vm: mut &node_bridge.Vm, b: &[byte]): node_bridge.JsVal {
+    if len(b) == 0 { return node_buffer.makeBufferZeroed(vm, 0) }
+    return node_buffer.makeBufferFromBytes(vm, b)
+}
+
+fn sniForHost(host: &str): str {
+    if len(host) == 0 { return "" }
+    if node_dns.ipFamilyOf(host) != 0 { return "" }
+    return host.clone()
+}
+
+fn getOptBool(vm: mut &node_bridge.Vm, obj: u32, name: &str, def: bool): bool {
+    let v = node_bridge.getProp(vm, obj, node_bridge.internProp(vm, name))
+    if node_bridge.isUndef(v) { return def }
+    if node_bridge.isBool(v) { return node_bridge.asBool(v) }
+    if node_bridge.isNull(v) { return false }
+    if node_bridge.isNumber(v) { return node_bridge.toI32(vm, v) != i32(0) }
+    if node_bridge.isStr(v) { return len(&node_bridge.valToStr(vm, v)) > 0 }
+    return true
+}
+
+fn getOptStr(vm: mut &node_bridge.Vm, obj: u32, name: &str): str {
+    let v = node_bridge.getProp(vm, obj, node_bridge.internProp(vm, name))
+    if node_bridge.isStr(v) { return node_bridge.valToStr(vm, v) }
+    return ""
+}
+
+pub fn dispatchTls(vm: mut &node_bridge.Vm, hostId: int, thisVal: node_bridge.JsVal, args: &[node_bridge.JsVal]): node_bridge.JsVal {
+    let _tv = thisVal
+
+    // NHF_TLS_ENGINE_NEW(opts) -> slotIdx
+    if hostId == node_env.NHF_TLS_ENGINE_NEW {
+        var isServer = false
+        var servername = ""
+        var rejectUnauth = true
+        var certPem = ""
+        var keyPem = ""
+        var caPem = ""
+        var alpnList: []str = []
+        if len(args) >= 1 && node_bridge.isObj(args[0]) {
+            let o = node_bridge.asIdx(args[0])
+            isServer = getOptBool(vm, o, "isServer", false)
+            servername = getOptStr(vm, o, "servername")
+            rejectUnauth = getOptBool(vm, o, "rejectUnauthorized", true)
+            let certV = node_bridge.getProp(vm, o, node_bridge.internProp(vm, "cert"))
+            let keyV = node_bridge.getProp(vm, o, node_bridge.internProp(vm, "key"))
+            let caV = node_bridge.getProp(vm, o, node_bridge.internProp(vm, "ca"))
+            certPem = readPemInput(vm, certV)
+            keyPem = readPemInput(vm, keyV)
+            caPem = readPemInput(vm, caV)
+            let alpnV = node_bridge.getProp(vm, o, node_bridge.internProp(vm, "ALPNProtocols"))
+            if node_bridge.isArray(vm, alpnV) {
+                let ao = node_bridge.asIdx(alpnV)
+                let an = node_bridge.arrLen(vm, ao)
+                for i in 0..an {
+                    let item = node_bridge.arrGet(vm, ao, i)
+                    if node_bridge.isStr(item) {
+                        append(mut &alpnList, node_bridge.valToStr(vm, item))
+                    }
+                }
+            }
+        }
+
+        var roots = x509.newCertPool()
+        var hasRoots = false
+        var verifyPeer = false
+        if !isServer && rejectUnauth {
+            if len(&caPem) > 0 {
+                let _added = roots.appendPem(&caPem)
+                hasRoots = true
+            } else {
+                match x509.loadSystemRoots() {
+                    Ok(r) { roots = r; hasRoots = true }
+                    Err(m) { return node_bridge.throwErr(vm, &("TLS roots: " + m)) }
+                }
+            }
+            verifyPeer = true
+        }
+
+        var certChain: []x509.Certificate = []
+        var hasPrivKey = false
+        var privKey: Option[x509.PrivateKey] = None
+        if len(&certPem) > 0 {
+            match x509.parseCertificatesFromPem(&certPem) {
+                Ok(cs) { certChain = cs }
+                Err(m) { return node_bridge.throwErr(vm, &("Invalid TLS cert: " + m)) }
+            }
+            let kp = if len(&keyPem) > 0 { keyPem } else { certPem }
+            match x509.parsePrivateKeyPem(&kp) {
+                Ok(pk) {
+                    if len(certChain) > 0 && !x509.privateKeyMatchesPublic(&pk, &certChain[0].publicKey) {
+                        return node_bridge.throwErr(vm, "TLS private key does not match certificate")
+                    }
+                    hasPrivKey = true
+                    privKey = Some(pk)
+                }
+                Err(m) { return node_bridge.throwErr(vm, &("Invalid TLS key: " + m)) }
+            }
+        } else if isServer {
+            return node_bridge.throwErr(vm, "TLS server requires cert and key options")
+        }
+
+        let cfg = tm.TlsConfig{
+            isServer: isServer,
+            isQuic: false,
+            minVer: tm.VER_TLS12,
+            maxVer: tm.VER_TLS13,
+            serverName: servername.clone(),
+            sni: if !isServer { sniForHost(&servername) } else { "" },
+            verifyName: !isServer && rejectUnauth && len(&servername) > 0,
+            verifyPeer: verifyPeer,
+            requireClientCert: false,
+            insecureSkipVerify: !isServer && !rejectUnauth,
+            hasRoots: hasRoots,
+            roots: roots,
+            pins: [],
+            alpn: alpnList,
+            certChain: certChain,
+            hasPrivKey: hasPrivKey,
+            privKey: privKey,
+            quicLocalParams: [],
+            nowSecOverride: 0,
+            preferredGroups: []
+        }
+        var coreBox: []tm.TlsSessionCore = [tm.newSessionCore(cfg)]
+        var slotIdx = -1
+        withTlsState(fn(st: mut &TlsState) {
+            let entry = TlsSlot{alive: true, isServer: isServer, rejectUnauthorized: rejectUnauth, state: TLS_ST_HANDSHAKE, core: pop(mut &coreBox)}
+            if len(st.free) > 0 {
+                slotIdx = pop(mut &st.free)
+                st.slots[slotIdx] = entry
+            } else {
+                slotIdx = len(st.slots)
+                append(mut &st.slots, entry)
+            }
+        })
+        return node_bridge.valInt(i32(slotIdx))
+    }
+
+    if hostId == node_env.NHF_TLS_FEED {
+        if len(args) < 2 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        let data = readBytesArg(vm, args[1])
+        if len(&data) == 0 { return node_bridge.JS_UNDEF }
+        withTlsState(fn(st: mut &TlsState) {
+            if idx >= 0 && idx < len(st.slots) && st.slots[idx].alive && st.slots[idx].state != TLS_ST_FAILED {
+                st.slots[idx].core.feedNet(&data)
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_TLS_TAKE_OUTPUT {
+        if len(args) < 1 { return node_buffer.makeBufferZeroed(vm, 0) }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        var outBytes: []byte = []
+        withTlsState(fn(st: mut &TlsState) {
+            if idx >= 0 && idx < len(st.slots) && st.slots[idx].alive {
+                outBytes = st.slots[idx].core.takeOutNet()
+            }
+        })
+        return bufferFromBytes(vm, &outBytes)
+    }
+
+    if hostId == node_env.NHF_TLS_HANDSHAKE {
+        if len(args) < 1 { return node_bridge.JS_NULL }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        var done = false
+        var errMsg = ""
+        var outBytes: []byte = []
+        withTlsState(fn(st: mut &TlsState) {
+            if idx < 0 || idx >= len(st.slots) || !st.slots[idx].alive { errMsg = "TLS engine closed"; return }
+            if st.slots[idx].state == TLS_ST_OPEN || st.slots[idx].state == TLS_ST_SHUT {
+                done = true
+                outBytes = st.slots[idx].core.takeOutNet()
+                return
+            }
+            if st.slots[idx].state == TLS_ST_FAILED {
+                errMsg = "TLS handshake failed"
+                return
+            }
+            match st.slots[idx].core.advance() {
+                Ok(d) {
+                    if d { st.slots[idx].state = TLS_ST_OPEN; done = true }
+                }
+                Err(f) {
+                    st.slots[idx].state = TLS_ST_FAILED
+                    errMsg = f.msg.clone()
+                }
+            }
+            outBytes = st.slots[idx].core.takeOutNet()
+        })
+        let objOff = node_bridge.newPlainObj(vm)
+        let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(objOff))
+        let outBuf = bufferFromBytes(vm, &outBytes)
+        let live = node_bridge.asIdx(node_bridge.tempRootAt(vm, rm))
+        node_bridge.setPropNamed(vm, live, "done", node_bridge.valBool(done))
+        node_bridge.setPropNamed(vm, live, "out", outBuf)
+        if len(&errMsg) > 0 {
+            node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "error", node_bridge.newStr(vm, &errMsg))
+        }
+        let res = node_bridge.tempRootAt(vm, rm)
+        node_bridge.popTempRootsTo(vm, rm)
+        return res
+    }
+
+    if hostId == node_env.NHF_TLS_READ {
+        if len(args) < 1 { return node_bridge.JS_NULL }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        var chunks: []byte = []
+        var closeNotified = false
+        var errMsg = ""
+        var outBytes: []byte = []
+        var scratch = array(16384, byte(0))
+        withTlsState(fn(st: mut &TlsState) {
+            if idx < 0 || idx >= len(st.slots) || !st.slots[idx].alive { errMsg = "TLS engine closed"; return }
+            while true {
+                match st.slots[idx].core.readApp(mut &scratch) {
+                    Ok(n) {
+                        if n == -1 { break } // WANT_INPUT
+                        if n == 0 {
+                            closeNotified = st.slots[idx].core.closeNotifiedState()
+                            break
+                        }
+                        let old = len(&chunks)
+                        var merged = array(old + n, byte(0))
+                        if old > 0 {
+                            node_bridge.memcpyAddr(node_bridge.bytesAddr(&merged), node_bridge.bytesAddr(&chunks), old)
+                        }
+                        node_bridge.memcpyAddr(node_bridge.bytesAddr(&merged) + old, node_bridge.bytesAddr(&scratch), n)
+                        chunks = merged
+                    }
+                    Err(f) {
+                        st.slots[idx].state = TLS_ST_FAILED
+                        errMsg = f.msg.clone()
+                        break
+                    }
+                }
+            }
+            outBytes = st.slots[idx].core.takeOutNet()
+            if !closeNotified { closeNotified = st.slots[idx].core.closeNotifiedState() }
+        })
+        let objOff = node_bridge.newPlainObj(vm)
+        let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(objOff))
+        let dataBuf = if len(&chunks) > 0 { bufferFromBytes(vm, &chunks) } else { node_bridge.JS_NULL }
+        let rmD = node_bridge.pushTempRoot(vm, dataBuf)
+        let outBuf = bufferFromBytes(vm, &outBytes)
+        let live = node_bridge.asIdx(node_bridge.tempRootAt(vm, rm))
+        node_bridge.setPropNamed(vm, live, "data", node_bridge.tempRootAt(vm, rmD))
+        node_bridge.setPropNamed(vm, live, "out", outBuf)
+        node_bridge.setPropNamed(vm, live, "closeNotified", node_bridge.valBool(closeNotified))
+        if len(&errMsg) > 0 {
+            node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "error", node_bridge.newStr(vm, &errMsg))
+        }
+        let res = node_bridge.tempRootAt(vm, rm)
+        node_bridge.popTempRootsTo(vm, rm)
+        return res
+    }
+
+    if hostId == node_env.NHF_TLS_WRITE {
+        if len(args) < 2 { return node_bridge.JS_NULL }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        let data = readBytesArg(vm, args[1])
+        var outBytes: []byte = []
+        var errMsg = ""
+        withTlsState(fn(st: mut &TlsState) {
+            if idx < 0 || idx >= len(st.slots) || !st.slots[idx].alive { errMsg = "TLS engine closed"; return }
+            if st.slots[idx].state != TLS_ST_OPEN { errMsg = "TLS socket not open"; return }
+            var off = 0
+            while off < len(&data) {
+                let n = if len(&data) - off < 16384 { len(&data) - off } else { 16384 }
+                match st.slots[idx].core.writeApp(data[off..off + n]) {
+                    Ok(_) {}
+                    Err(f) {
+                        st.slots[idx].state = TLS_ST_FAILED
+                        errMsg = f.msg.clone()
+                        break
+                    }
+                }
+                off += n
+            }
+            outBytes = st.slots[idx].core.takeOutNet()
+        })
+        let objOff = node_bridge.newPlainObj(vm)
+        let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(objOff))
+        let outBuf = bufferFromBytes(vm, &outBytes)
+        let live = node_bridge.asIdx(node_bridge.tempRootAt(vm, rm))
+        node_bridge.setPropNamed(vm, live, "out", outBuf)
+        if len(&errMsg) > 0 {
+            node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "error", node_bridge.newStr(vm, &errMsg))
+        }
+        let res = node_bridge.tempRootAt(vm, rm)
+        node_bridge.popTempRootsTo(vm, rm)
+        return res
+    }
+
+    if hostId == node_env.NHF_TLS_SHUTDOWN {
+        if len(args) < 1 { return node_buffer.makeBufferZeroed(vm, 0) }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        var outBytes: []byte = []
+        withTlsState(fn(st: mut &TlsState) {
+            if idx >= 0 && idx < len(st.slots) && st.slots[idx].alive && st.slots[idx].state == TLS_ST_OPEN {
+                st.slots[idx].core.shutdownNotify()
+                st.slots[idx].state = TLS_ST_SHUT
+                outBytes = st.slots[idx].core.takeOutNet()
+            }
+        })
+        return bufferFromBytes(vm, &outBytes)
+    }
+
+    if hostId == node_env.NHF_TLS_INFO {
+        if len(args) < 1 { return node_bridge.JS_NULL }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        var proto = ""
+        var cipher = ""
+        var alpn = ""
+        var vcode = 0
+        var vmsg = ""
+        var isSrv = false
+        var rejUnauth = true
+        withTlsState(fn(st: mut &TlsState) {
+            if idx >= 0 && idx < len(st.slots) && st.slots[idx].alive {
+                proto = st.slots[idx].core.versionStr()
+                cipher = st.slots[idx].core.cipherNameStr()
+                alpn = st.slots[idx].core.selectedAlpnStr()
+                vcode = st.slots[idx].core.verifyResultCode()
+                vmsg = st.slots[idx].core.verifyResultMsg()
+                isSrv = st.slots[idx].isServer
+                rejUnauth = st.slots[idx].rejectUnauthorized
+            }
+        })
+        let objOff = node_bridge.newPlainObj(vm)
+        let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(objOff))
+        let live = node_bridge.asIdx(node_bridge.tempRootAt(vm, rm))
+        node_bridge.setPropNamed(vm, live, "protocol", node_bridge.newStr(vm, &proto))
+        node_bridge.setPropNamed(vm, live, "cipher", node_bridge.newStr(vm, &cipher))
+        node_bridge.setPropNamed(vm, live, "alpnProtocol", if len(&alpn) > 0 { node_bridge.newStr(vm, &alpn) } else { node_bridge.JS_FALSE })
+        let authorized = !isSrv && rejUnauth && vcode == 0
+        node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "authorized", node_bridge.valBool(authorized))
+        node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "authorizationError", if !authorized && len(&vmsg) > 0 { node_bridge.newStr(vm, &vmsg) } else { node_bridge.JS_NULL })
+        let res = node_bridge.tempRootAt(vm, rm)
+        node_bridge.popTempRootsTo(vm, rm)
+        return res
+    }
+
+    if hostId == node_env.NHF_TLS_FREE {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        withTlsState(fn(st: mut &TlsState) {
+            if idx >= 0 && idx < len(st.slots) && st.slots[idx].alive {
+                st.slots[idx].alive = false
+                append(mut &st.free, idx)
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    return node_bridge.JS_UNDEF
+}
+
+fn tlsJsSource(): str {
+    var L: []str = [
+        "(function(net, Duplex, Buffer, native) {",
+        "'use strict';",
+        "class TLSSocket extends Duplex {",
+        "  constructor(rawSocket, opts) {",
+        "    opts = opts || {};",
+        "    super({ allowHalfOpen: !!opts.allowHalfOpen, decodeStrings: true, highWaterMark: 65536 });",
+        "    this._socket = rawSocket;",
+        "    this._isServer = !!opts.isServer;",
+        "    this._opts = opts;",
+        "    this._engine = -1;",
+        "    this._handshaking = true;",
+        "    this._secureEmitted = false;",
+        "    this._encoding = null;",
+        "    this._info = { protocol: null, cipher: null, alpnProtocol: false, authorized: false, authorizationError: null };",
+        "    this._closingRaw = false;",
+        "    this.encrypted = true;",
+        "    this.authorized = false;",
+        "    this.authorizationError = null;",
+        "    this.alpnProtocol = false;",
+        "    this.servername = opts.servername || '';",
+        "    this._initEngine();",
+        "    this._wireSocket();",
+        "  }",
+        "  get remoteAddress() { return this._socket ? this._socket.remoteAddress : undefined; }",
+        "  get remotePort() { return this._socket ? this._socket.remotePort : undefined; }",
+        "  get remoteFamily() { return this._socket ? this._socket.remoteFamily : undefined; }",
+        "  get localAddress() { return this._socket ? this._socket.localAddress : undefined; }",
+        "  get localPort() { return this._socket ? this._socket.localPort : undefined; }",
+        "  address() { return this._socket ? this._socket.address() : {}; }",
+        "  getProtocol() { return this._info.protocol || null; }",
+        "  getCipher() { return { name: this._info.cipher || '', standardName: this._info.cipher || '', version: this._info.protocol || '' }; }",
+        "  setNoDelay(v) { if (this._socket) this._socket.setNoDelay(v); return this; }",
+        "  setKeepAlive(e, d) { if (this._socket) this._socket.setKeepAlive(e, d); return this; }",
+        "  setTimeout(ms, cb) { if (cb) this.once('timeout', cb); if (this._socket) this._socket.setTimeout(ms); return this; }",
+        "  setEncoding(enc) { this._encoding = enc || 'utf8'; return this; }",
+        "  ref() { if (this._socket) this._socket.ref(); return this; }",
+        "  unref() { if (this._socket) this._socket.unref(); return this; }",
+        "  _initEngine() {",
+        "    this._engine = native.engineNew({",
+        "      isServer: this._isServer,",
+        "      servername: this._opts.servername || this._opts.host || '',",
+        "      rejectUnauthorized: this._opts.rejectUnauthorized !== false,",
+        "      cert: this._opts.cert,",
+        "      key: this._opts.key,",
+        "      ca: this._opts.ca,",
+        "      ALPNProtocols: this._opts.ALPNProtocols",
+        "    });",
+        "  }",
+        "  _flushOut(buf) {",
+        "    if (buf && buf.length > 0 && this._socket && !this._socket.destroyed) {",
+        "      this._socket.write(buf);",
+        "    }",
+        "  }",
+        "  _stepHandshake() {",
+        "    if (this._engine < 0 || !this._handshaking) return;",
+        "    var res = native.handshake(this._engine);",
+        "    this._flushOut(res.out);",
+        "    if (res.error) {",
+        "      var err = new Error(res.error);",
+        "      err.code = 'ERR_TLS_HANDSHAKE';",
+        "      this.destroy(err);",
+        "      return;",
+        "    }",
+        "    if (res.done) {",
+        "      this._handshaking = false;",
+        "      this._info = native.info(this._engine);",
+        "      this.authorized = this._info.authorized;",
+        "      this.authorizationError = this._info.authorizationError;",
+        "      this.alpnProtocol = this._info.alpnProtocol;",
+        "      if (!this._secureEmitted) {",
+        "        this._secureEmitted = true;",
+        "        if (this._isServer) {",
+        "          this.emit('secure');",
+        "        } else {",
+        "          this.emit('secureConnect');",
+        "        }",
+        "        this._drainPlaintext();",
+        "      }",
+        "    }",
+        "  }",
+        "  _drainPlaintext() {",
+        "    if (this._engine < 0 || this._handshaking) return;",
+        "    var r = native.read(this._engine);",
+        "    this._flushOut(r.out);",
+        "    if (r.error) {",
+        "      this.destroy(new Error(r.error));",
+        "      return;",
+        "    }",
+        "    if (r.data && r.data.length > 0) {",
+        "      this.push(this._encoding ? r.data.toString(this._encoding) : r.data);",
+        "    }",
+        "    if (r.closeNotified) {",
+        "      this.push(null);",
+        "    }",
+        "  }",
+        "  _wireSocket() {",
+        "    var self = this;",
+        "    var raw = this._socket;",
+        "    raw.on('connect', function() {",
+        "      self.emit('connect');",
+        "      self._stepHandshake();",
+        "    });",
+        "    raw.on('data', function(chunk) {",
+        "      if (self._engine < 0) return;",
+        "      native.feed(self._engine, chunk);",
+        "      if (self._handshaking) {",
+        "        self._stepHandshake();",
+        "      } else {",
+        "        self._drainPlaintext();",
+        "      }",
+        "    });",
+        "    raw.on('end', function() {",
+        "      if (self._handshaking) {",
+        "        self.destroy(new Error('TLS connection closed during handshake'));",
+        "      } else {",
+        "        self.push(null);",
+        "      }",
+        "    });",
+        "    raw.on('timeout', function() { self.emit('timeout'); });",
+        "    raw.on('error', function(err) { self.destroy(err); });",
+        "    raw.on('close', function(hadErr) {",
+        "      self._freeEngine();",
+        "      self._readableState.destroyed = true;",
+        "      self._writableState.destroyed = true;",
+        "      self.emit('close', !!hadErr);",
+        "    });",
+        "    if (!raw.connecting) {",
+        "      process.nextTick(function() { self._stepHandshake(); });",
+        "    }",
+        "  }",
+        "  _read(size) {}",
+        "  _write(chunk, enc, cb) {",
+        "    if (this._engine < 0 || !this._socket || this._socket.destroyed) {",
+        "      cb(new Error('TLS socket closed'));",
+        "      return;",
+        "    }",
+        "    var buf = Buffer.isBuffer(chunk) ? chunk : (chunk instanceof Uint8Array ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(String(chunk), enc || 'utf8'));",
+        "    var r = native.write(this._engine, buf);",
+        "    if (r.error) { cb(new Error(r.error)); return; }",
+        "    this._flushOut(r.out);",
+        "    cb(null);",
+        "  }",
+        "  _final(cb) {",
+        "    if (this._engine >= 0) {",
+        "      var bye = native.shutdown(this._engine);",
+        "      this._flushOut(bye);",
+        "    }",
+        "    if (this._socket && !this._socket.destroyed) this._socket.end();",
+        "    cb(null);",
+        "  }",
+        "  _freeEngine() {",
+        "    if (this._engine >= 0) { var e = this._engine; this._engine = -1; native.free(e); }",
+        "  }",
+        "  _destroy(err, cb) {",
+        "    this._freeEngine();",
+        "    if (this._socket && !this._socket.destroyed) this._socket.destroy();",
+        "    cb(err);",
+        "  }",
+        "}",
+        "class Server extends net.Server {",
+        "  constructor(opts, listener) {",
+        "    if (typeof opts === 'function') { listener = opts; opts = {}; }",
+        "    opts = opts || {};",
+        "    super(opts);",
+        "    this._tlsOpts = opts;",
+        "    if (typeof listener === 'function') this.on('secureConnection', listener);",
+        "    var self = this;",
+        "    this.on('connection', function(rawSock) {",
+        "      var tlsSock;",
+        "      try {",
+        "        tlsSock = new TLSSocket(rawSock, {",
+        "          isServer: true,",
+        "          cert: self._tlsOpts.cert,",
+        "          key: self._tlsOpts.key,",
+        "          ca: self._tlsOpts.ca,",
+        "          ALPNProtocols: self._tlsOpts.ALPNProtocols,",
+        "          rejectUnauthorized: false",
+        "        });",
+        "      } catch (err) {",
+        "        rawSock.destroy();",
+        "        self.emit('tlsClientError', err, rawSock);",
+        "        return;",
+        "      }",
+        "      tlsSock.on('secure', function() {",
+        "        self.emit('secureConnection', tlsSock);",
+        "      });",
+        "      tlsSock.on('error', function(err) {",
+        "        if (!tlsSock._secureEmitted) self.emit('tlsClientError', err, tlsSock);",
+        "      });",
+        "    });",
+        "  }",
+        "}",
+        "function createServer(opts, listener) { return new Server(opts, listener); }",
+        "function connect() {",
+        "  var args = arguments;",
+        "  var opts = {};",
+        "  var cb = null;",
+        "  if (typeof args[0] === 'object' && args[0] !== null) {",
+        "    opts = Object.assign({}, args[0]);",
+        "    if (typeof args[1] === 'function') cb = args[1];",
+        "  } else {",
+        "    opts.port = Number(args[0]);",
+        "    if (typeof args[1] === 'string') {",
+        "      opts.host = args[1];",
+        "      if (typeof args[2] === 'object' && args[2] !== null) { opts = Object.assign(opts, args[2]); cb = args[3]; }",
+        "      else if (typeof args[2] === 'function') cb = args[2];",
+        "    } else if (typeof args[1] === 'object' && args[1] !== null) {",
+        "      opts = Object.assign(opts, args[1]); cb = args[2];",
+        "    } else if (typeof args[1] === 'function') {",
+        "      cb = args[1];",
+        "    }",
+        "  }",
+        "  if (!opts.servername && opts.host) opts.servername = opts.host;",
+        "  var raw = opts.socket ? opts.socket : net.connect({ host: opts.host || '127.0.0.1', port: opts.port | 0, path: opts.path });",
+        "  var tlsSock = new TLSSocket(raw, Object.assign({}, opts, { isServer: false }));",
+        "  if (typeof cb === 'function') tlsSock.once('secureConnect', cb);",
+        "  return tlsSock;",
+        "}",
+        "var mod = {",
+        "  TLSSocket: TLSSocket,",
+        "  Server: Server,",
+        "  createServer: createServer,",
+        "  connect: connect,",
+        "  DEFAULT_MIN_VERSION: 'TLSv1.2',",
+        "  DEFAULT_MAX_VERSION: 'TLSv1.3'",
+        "};",
+        "mod.default = mod;",
+        "return mod;",
+        "})"
+    ]
+    return strings.join(&L, "\n")
+}
+
+pub fn ensureTlsModule(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    var cached = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { cached = slot[0].tlsModVal }
+    })
+    if node_bridge.isObj(cached) { return cached }
+
+    let netMod = node_net.ensureNetModule(vm)
+    let rmNet = node_bridge.pushTempRoot(vm, netMod)
+    let streamMod = node_stream.ensureStreamModule(vm)
+    let rmSt = node_bridge.pushTempRoot(vm, streamMod)
+    let duplex = node_bridge.getProp(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmSt)), node_bridge.internProp(vm, "Duplex"))
+    let rmDup = node_bridge.pushTempRoot(vm, duplex)
+    let bufCtor = node_buffer.ensureBuffer(vm)
+    let rmBuf = node_bridge.pushTempRoot(vm, bufCtor)
+
+    let natOff = node_bridge.newOldPlainObj(vm)
+    let rmNat = node_bridge.pushTempRoot(vm, node_bridge.valObj(natOff))
+    let liveNat = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmNat))
+    node_bridge.installHostMethod(vm, liveNat, "engineNew", node_env.NHF_TLS_ENGINE_NEW)
+    node_bridge.installHostMethod(vm, liveNat, "feed", node_env.NHF_TLS_FEED)
+    node_bridge.installHostMethod(vm, liveNat, "takeOutput", node_env.NHF_TLS_TAKE_OUTPUT)
+    node_bridge.installHostMethod(vm, liveNat, "handshake", node_env.NHF_TLS_HANDSHAKE)
+    node_bridge.installHostMethod(vm, liveNat, "read", node_env.NHF_TLS_READ)
+    node_bridge.installHostMethod(vm, liveNat, "write", node_env.NHF_TLS_WRITE)
+    node_bridge.installHostMethod(vm, liveNat, "shutdown", node_env.NHF_TLS_SHUTDOWN)
+    node_bridge.installHostMethod(vm, liveNat, "info", node_env.NHF_TLS_INFO)
+    node_bridge.installHostMethod(vm, liveNat, "free", node_env.NHF_TLS_FREE)
+
+    let src = tlsJsSource()
+    var factory = node_bridge.JS_UNDEF
+    match node_bridge.evalScriptUrl(vm, &src, "node:tls") {
+        Ok(f) { factory = f }
+        Err(e) {
+            node_bridge.popTempRootsTo(vm, rmNet)
+            return node_bridge.throwErr(vm, &e)
+        }
+    }
+    let rmF = node_bridge.pushTempRoot(vm, factory)
+    let args: []node_bridge.JsVal = [
+        node_bridge.tempRootAt(vm, rmNet),
+        node_bridge.tempRootAt(vm, rmDup),
+        node_bridge.tempRootAt(vm, rmBuf),
+        node_bridge.tempRootAt(vm, rmNat)
+    ]
+    match node_bridge.callVal(vm, node_bridge.tempRootAt(vm, rmF), node_bridge.JS_UNDEF, &args) {
+        Ok(modV) {
+            let rmM = node_bridge.pushTempRoot(vm, modV)
+            let out = node_bridge.tempRootAt(vm, rmM)
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) > 0 { slot[0].tlsModVal = out }
+            })
+            node_bridge.popTempRootsTo(vm, rmNet)
+            return out
+        }
+        Err(e) {
+            node_bridge.popTempRootsTo(vm, rmNet)
+            return node_bridge.throwErr(vm, &e)
+        }
+    }
+}

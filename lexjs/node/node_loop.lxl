@@ -12,6 +12,7 @@
 //      keep looping; otherwise emit 'exit' once and finish.
 
 import "task"
+import "ffi"
 import "./node_bridge"
 import "./node_env"
 import "./node_buffer"
@@ -23,9 +24,28 @@ extern "c" fn cLoopProcWrite(fd: int, buf: &[byte], n: int): int as "lxllib_proc
 extern "c" fn cLoopNetClose(fd: int) as "lxllib_net_close"
 extern "c" fn cLoopCloseFd(fd: i32): i32 as "close"
 extern "c" fn cLoopProcReap(pid: int, block: int, status: mut &int): int as "lxllib_proc_reap"
+extern "c" fn cLoopAccept4(fd: i32, addr: ptr, addrlen: ptr, flags: i32): i32 as "accept4"
+extern "c" fn cLoopReadBuf(fd: int, buf: mut &[byte], n: int): int as "lxllib_net_read"
+extern "c" fn cLoopWritePtr(fd: i32, buf: ptr, n: int): int as "write"
+extern "c" fn cLoopSoError(fd: int): int as "lxllib_net_soerror"
+extern "c" fn cLoopShutdown(fd: i32, how: i32): i32 as "shutdown"
+extern "c" fn cLoopRecvfrom(fd: i32, b: mut &[byte], n: int, flags: i32, sa: ptr, salen: mut &int): int as "recvfrom"
+extern "c" fn cLoopErrno(): int as "lxl_errno"
+
+fn loopAddrToPtr(a: int): ptr {
+    var box = ffi.alloc(8)
+    for i in 0..8 { box.set(i, byte((a >> (i * 8)) & 0xFF)) }
+    return box.getPtr(0)
+}
 
 const LOOP_EAGAIN: int = 11
 const LOOP_EINTR: int  = 4
+const LOOP_SOCK_NONBLOCK: i32 = 0x800
+const LOOP_SOCK_CLOEXEC: i32  = 0x80000
+const LOOP_SOL_SOCKET: i32    = 1
+const LOOP_SO_ERROR: i32      = 4
+const LOOP_SHUT_WR: i32       = 1
+const LOOP_AF_INET6: int      = 10
 
 fn loopSigNumToName(sig: int): str {
     if sig == 1 { return "SIGHUP" }
@@ -55,6 +75,529 @@ fn readU64LeLoop(buf: &[byte], off: int): int {
         d = d | (u64(buf[off + i]) << (i * 8))
     }
     return int(d)
+}
+
+fn loopHexWord(v: int): str {
+    let ds = "0123456789abcdef"
+    if v == 0 { return "0" }
+    var out = ""
+    var n = v
+    while n > 0 {
+        out = strSlice(ds, n % 16, n % 16 + 1) + out
+        n = n / 16
+    }
+    return out
+}
+
+fn loopFmtIpv4(b: &[byte], off: int): str {
+    return intToStr(int(b[off])) + "." + intToStr(int(b[off + 1])) + "." +
+           intToStr(int(b[off + 2])) + "." + intToStr(int(b[off + 3]))
+}
+
+fn loopFmtIpv6(b: &[byte], off: int): str {
+    var g = array(8, 0)
+    for i in 0..8 { g[i] = (int(b[off + 2 * i]) << 8) | int(b[off + 2 * i + 1]) }
+    var mapped = g[5] == 0xffff
+    for i in 0..5 { if g[i] != 0 { mapped = false } }
+    if mapped {
+        return "::ffff:" + intToStr(int(b[off + 12])) + "." + intToStr(int(b[off + 13])) + "." +
+               intToStr(int(b[off + 14])) + "." + intToStr(int(b[off + 15]))
+    }
+    var best = -1
+    var bestLen = 1
+    var i = 0
+    while i < 8 {
+        if g[i] == 0 {
+            var j = i
+            while j < 8 && g[j] == 0 { j += 1 }
+            if j - i > bestLen { best = i; bestLen = j - i }
+            i = j
+        } else { i += 1 }
+    }
+    var s = ""
+    i = 0
+    while i < 8 {
+        if i == best { s += "::"; i += bestLen }
+        else {
+            if i > 0 && i != best + bestLen { s += ":" }
+            s += loopHexWord(g[i])
+            i += 1
+        }
+    }
+    return s
+}
+
+fn loopFreeTcpConn(env: mut &node_env.NodeEnv, idx: int) {
+    if idx < 0 || idx >= len(env.tcpConns) || !env.tcpConns[idx].alive { return }
+    if env.tcpConns[idx].fd >= 0 {
+        let fd = env.tcpConns[idx].fd
+        env.epollDel(fd)
+        let _c = cLoopCloseFd(i32(fd))
+        env.tcpConns[idx].fd = -1
+    }
+    if env.tcpConns[idx].onConnectHandle >= 0 { let h = env.tcpConns[idx].onConnectHandle; env.freeHandle(h); env.tcpConns[idx].onConnectHandle = -1 }
+    if env.tcpConns[idx].onDataHandle >= 0 { let h = env.tcpConns[idx].onDataHandle; env.freeHandle(h); env.tcpConns[idx].onDataHandle = -1 }
+    if env.tcpConns[idx].onEndHandle >= 0 { let h = env.tcpConns[idx].onEndHandle; env.freeHandle(h); env.tcpConns[idx].onEndHandle = -1 }
+    if env.tcpConns[idx].onDrainHandle >= 0 { let h = env.tcpConns[idx].onDrainHandle; env.freeHandle(h); env.tcpConns[idx].onDrainHandle = -1 }
+    if env.tcpConns[idx].onErrorHandle >= 0 { let h = env.tcpConns[idx].onErrorHandle; env.freeHandle(h); env.tcpConns[idx].onErrorHandle = -1 }
+    if env.tcpConns[idx].onCloseHandle >= 0 { let h = env.tcpConns[idx].onCloseHandle; env.freeHandle(h); env.tcpConns[idx].onCloseHandle = -1 }
+    env.tcpConns[idx].writeBuf = []
+    env.tcpConns[idx].writeOff = 0
+    env.tcpConns[idx].writeLen = 0
+    if env.tcpConns[idx].hasRef {
+        env.tcpConns[idx].hasRef = false
+        if env.refIoHandles > 0 { env.refIoHandles -= 1 }
+    }
+    if env.activeIoHandles > 0 { env.activeIoHandles -= 1 }
+    env.tcpConns[idx].isClosed = true
+    env.tcpConns[idx].alive = false
+}
+
+fn dispatchTcpListen(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit, lIdx: int): Result[bool, str] {
+    var lfd = -1
+    var isUnix = false
+    var acceptCb = node_bridge.JS_UNDEF
+    var errCb = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 || lIdx < 0 || lIdx >= len(slot[0].tcpListeners) { return }
+        let l = &slot[0].tcpListeners[lIdx]
+        if !l.alive || l.fd < 0 { return }
+        lfd = l.fd
+        isUnix = l.isUnix
+        if l.onAcceptHandle >= 0 { acceptCb = slot[0].getHandle(l.onAcceptHandle) }
+        if l.onErrorHandle >= 0 { errCb = slot[0].getHandle(l.onErrorHandle) }
+    })
+    if lfd < 0 { return Ok(false) }
+
+    var fired = false
+    let rmA = node_bridge.pushTempRoot(vm, acceptCb)
+    let rmE = node_bridge.pushTempRoot(vm, errCb)
+    while true {
+        let cfd = cLoopAccept4(i32(lfd), nullPtr(), nullPtr(), LOOP_SOCK_NONBLOCK | LOOP_SOCK_CLOEXEC)
+        if cfd < i32(0) {
+            let e = cLoopErrno()
+            if e == LOOP_EAGAIN || e == LOOP_EINTR { break }
+            let liveE = node_bridge.tempRootAt(vm, rmE)
+            if node_bridge.isCallable(vm, liveE) {
+                var eArgs: []node_bridge.JsVal = [node_bridge.valInt(i32(e))]
+                node_bridge.clearExc(vm)
+                let _r = node_bridge.callFn(vm, useJit, jit, liveE, node_bridge.JS_UNDEF, &eArgs)
+            }
+            break
+        }
+        fired = true
+        var connIdx = -1
+        var addedOk = false
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            let mask = node_env.EPOLL_IN | node_env.EPOLL_RDHUP
+            for i in 0..len(slot[0].tcpConns) {
+                if !slot[0].tcpConns[i].alive { connIdx = i; break }
+            }
+            let ent = node_env.TcpConnEntry{
+                alive: true, hasRef: true, isClosed: false, isUnix: isUnix,
+                connecting: false, paused: false, readClosed: false,
+                shutdownPending: false, writeShutdownSent: false,
+                epollMask: mask, fd: int(cfd),
+                writeBuf: [], writeOff: 0, writeLen: 0, bytesRead: 0, bytesWritten: 0,
+                onConnectHandle: -1, onDataHandle: -1, onEndHandle: -1,
+                onDrainHandle: -1, onErrorHandle: -1, onCloseHandle: -1
+            }
+            if connIdx < 0 {
+                connIdx = len(slot[0].tcpConns)
+                append(mut &slot[0].tcpConns, ent)
+            } else {
+                slot[0].tcpConns[connIdx] = ent
+            }
+            if slot[0].epollAdd(int(cfd), mask, node_env.EPOLL_KIND_TCP_CONN, connIdx) {
+                slot[0].activeIoHandles += 1
+                slot[0].refIoHandles += 1
+                addedOk = true
+            } else {
+                slot[0].tcpConns[connIdx].alive = false
+                slot[0].tcpConns[connIdx].fd = -1
+            }
+        })
+        if !addedOk {
+            let _c = cLoopCloseFd(cfd)
+            continue
+        }
+        let liveA = node_bridge.tempRootAt(vm, rmA)
+        if node_bridge.isCallable(vm, liveA) {
+            var aArgs: []node_bridge.JsVal = [node_bridge.valInt(i32(connIdx))]
+            node_bridge.clearExc(vm)
+            match node_bridge.callFn(vm, useJit, jit, liveA, node_bridge.JS_UNDEF, &aArgs) {
+                Ok(_) {}
+                Err(msg) {
+                    if !envIsExiting() {
+                        match handleUncaughtError(vm, useJit, jit, &msg) {
+                            Ok(_) {}
+                            Err(e) { node_bridge.popTempRootsTo(vm, rmA); return Err(e) }
+                        }
+                    }
+                }
+            }
+        }
+        if envIsExiting() { break }
+    }
+    node_bridge.popTempRootsTo(vm, rmA)
+    return Ok(fired)
+}
+
+fn dispatchTcpConn(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit, idx: int, evMask: u32): Result[bool, str] {
+    var alive = false
+    var fd = -1
+    var connecting = false
+    var paused = false
+    var readClosed = false
+    var connectCb = node_bridge.JS_UNDEF
+    var dataCb = node_bridge.JS_UNDEF
+    var endCb = node_bridge.JS_UNDEF
+    var drainCb = node_bridge.JS_UNDEF
+    var errCb = node_bridge.JS_UNDEF
+    var closeCb = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 || idx < 0 || idx >= len(slot[0].tcpConns) { return }
+        let c = &slot[0].tcpConns[idx]
+        if !c.alive || c.isClosed || c.fd < 0 { return }
+        alive = true
+        fd = c.fd
+        connecting = c.connecting
+        paused = c.paused
+        readClosed = c.readClosed
+        if c.onConnectHandle >= 0 { connectCb = slot[0].getHandle(c.onConnectHandle) }
+        if c.onDataHandle >= 0 { dataCb = slot[0].getHandle(c.onDataHandle) }
+        if c.onEndHandle >= 0 { endCb = slot[0].getHandle(c.onEndHandle) }
+        if c.onDrainHandle >= 0 { drainCb = slot[0].getHandle(c.onDrainHandle) }
+        if c.onErrorHandle >= 0 { errCb = slot[0].getHandle(c.onErrorHandle) }
+        if c.onCloseHandle >= 0 { closeCb = slot[0].getHandle(c.onCloseHandle) }
+    })
+    if !alive { return Ok(false) }
+
+    var fired = false
+
+    // 1. Complete async non-blocking connect()
+    if connecting && (evMask & (node_env.EPOLL_OUT | node_env.EPOLL_ERR | node_env.EPOLL_HUP)) != u32(0) {
+        fired = true
+        let soErr = i32(cLoopSoError(fd))
+        if soErr != i32(0) {
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) > 0 { loopFreeTcpConn(mut &slot[0], idx) }
+            })
+            let rmErr = node_bridge.pushTempRoot(vm, errCb)
+            let rmCl = node_bridge.pushTempRoot(vm, closeCb)
+            if node_bridge.isCallable(vm, node_bridge.tempRootAt(vm, rmErr)) {
+                var eArgs: []node_bridge.JsVal = [node_bridge.valInt(soErr)]
+                node_bridge.clearExc(vm)
+                match node_bridge.callFn(vm, useJit, jit, node_bridge.tempRootAt(vm, rmErr), node_bridge.JS_UNDEF, &eArgs) {
+                    Ok(_) {}
+                    Err(msg) {
+                        if !envIsExiting() {
+                            match handleUncaughtError(vm, useJit, jit, &msg) {
+                                Ok(_) {}
+                                Err(e) { node_bridge.popTempRootsTo(vm, rmErr); return Err(e) }
+                            }
+                        }
+                    }
+                }
+            }
+            if node_bridge.isCallable(vm, node_bridge.tempRootAt(vm, rmCl)) {
+                var cArgs: []node_bridge.JsVal = [node_bridge.JS_TRUE]
+                node_bridge.clearExc(vm)
+                let _rc = node_bridge.callFn(vm, useJit, jit, node_bridge.tempRootAt(vm, rmCl), node_bridge.JS_UNDEF, &cArgs)
+            }
+            node_bridge.popTempRootsTo(vm, rmErr)
+            return Ok(true)
+        }
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx >= len(slot[0].tcpConns) || !slot[0].tcpConns[idx].alive { return }
+            slot[0].tcpConns[idx].connecting = false
+            var want = u32(0)
+            if !slot[0].tcpConns[idx].paused && !slot[0].tcpConns[idx].readClosed {
+                want = want | node_env.EPOLL_IN | node_env.EPOLL_RDHUP
+            }
+            if slot[0].tcpConns[idx].writeOff < slot[0].tcpConns[idx].writeLen || slot[0].tcpConns[idx].shutdownPending {
+                want = want | node_env.EPOLL_OUT
+            }
+            slot[0].tcpConns[idx].epollMask = want
+            let _m = slot[0].epollMod(fd, want)
+        })
+        if node_bridge.isCallable(vm, connectCb) {
+            var empty: []node_bridge.JsVal = []
+            node_bridge.clearExc(vm)
+            match node_bridge.callFn(vm, useJit, jit, connectCb, node_bridge.JS_UNDEF, &empty) {
+                Ok(_) {}
+                Err(msg) {
+                    if !envIsExiting() {
+                        match handleUncaughtError(vm, useJit, jit, &msg) {
+                            Ok(_) {}
+                            Err(e) { return Err(e) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Drain queued EPOLLOUT writes & pending SHUT_WR
+    if (evMask & node_env.EPOLL_OUT) != u32(0) {
+        var shouldDrain = false
+        var writeErr = 0
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx >= len(slot[0].tcpConns) || !slot[0].tcpConns[idx].alive || slot[0].tcpConns[idx].isClosed || slot[0].tcpConns[idx].connecting { return }
+            let wfd = slot[0].tcpConns[idx].fd
+            while slot[0].tcpConns[idx].writeOff < slot[0].tcpConns[idx].writeLen {
+                let off = slot[0].tcpConns[idx].writeOff
+                let rem = slot[0].tcpConns[idx].writeLen - off
+                let addr = node_bridge.bytesAddr(&slot[0].tcpConns[idx].writeBuf) + off
+                let w = cLoopWritePtr(i32(wfd), loopAddrToPtr(addr), rem)
+                if w > 0 {
+                    slot[0].tcpConns[idx].writeOff += w
+                } else {
+                    let e = cLoopErrno()
+                    if e == LOOP_EINTR { continue }
+                    if e == LOOP_EAGAIN { return }
+                    writeErr = e
+                    return
+                }
+            }
+            if slot[0].tcpConns[idx].writeOff >= slot[0].tcpConns[idx].writeLen {
+                slot[0].tcpConns[idx].writeBuf = []
+                slot[0].tcpConns[idx].writeOff = 0
+                slot[0].tcpConns[idx].writeLen = 0
+                let want = slot[0].tcpConns[idx].epollMask & (~node_env.EPOLL_OUT)
+                if want != slot[0].tcpConns[idx].epollMask {
+                    slot[0].tcpConns[idx].epollMask = want
+                    let _m = slot[0].epollMod(wfd, want)
+                }
+                if slot[0].tcpConns[idx].shutdownPending && !slot[0].tcpConns[idx].writeShutdownSent {
+                    slot[0].tcpConns[idx].shutdownPending = false
+                    slot[0].tcpConns[idx].writeShutdownSent = true
+                    let _sh = cLoopShutdown(i32(wfd), LOOP_SHUT_WR)
+                }
+                shouldDrain = true
+            }
+        })
+        if writeErr != 0 {
+            fired = true
+            let rmErr = node_bridge.pushTempRoot(vm, errCb)
+            if node_bridge.isCallable(vm, node_bridge.tempRootAt(vm, rmErr)) {
+                var eArgs: []node_bridge.JsVal = [node_bridge.valInt(i32(writeErr))]
+                node_bridge.clearExc(vm)
+                let _r = node_bridge.callFn(vm, useJit, jit, node_bridge.tempRootAt(vm, rmErr), node_bridge.JS_UNDEF, &eArgs)
+            }
+            node_bridge.popTempRootsTo(vm, rmErr)
+            return Ok(true)
+        }
+        if shouldDrain {
+            fired = true
+            if node_bridge.isCallable(vm, drainCb) {
+                var empty: []node_bridge.JsVal = []
+                node_bridge.clearExc(vm)
+                match node_bridge.callFn(vm, useJit, jit, drainCb, node_bridge.JS_UNDEF, &empty) {
+                    Ok(_) {}
+                    Err(msg) {
+                        if !envIsExiting() {
+                            match handleUncaughtError(vm, useJit, jit, &msg) {
+                                Ok(_) {}
+                                Err(e) { return Err(e) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Read incoming EPOLLIN / EOF / RDHUP data
+    if (evMask & (node_env.EPOLL_IN | node_env.EPOLL_HUP | node_env.EPOLL_RDHUP | node_env.EPOLL_ERR)) != u32(0) {
+        var rbuf = array(65536, byte(0))
+        let rmD = node_bridge.pushTempRoot(vm, dataCb)
+        let rmEnd = node_bridge.pushTempRoot(vm, endCb)
+        let rmErr2 = node_bridge.pushTempRoot(vm, errCb)
+        while true {
+            var canRead = false
+            var rfd = -1
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) == 0 || idx >= len(slot[0].tcpConns) { return }
+                let c = &slot[0].tcpConns[idx]
+                if c.alive && !c.isClosed && !c.paused && !c.readClosed && c.fd >= 0 {
+                    canRead = true
+                    rfd = c.fd
+                }
+            })
+            if !canRead { break }
+            let n = cLoopReadBuf(rfd, mut &rbuf, len(&rbuf))
+            if n > 0 {
+                fired = true
+                node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                    if len(slot) > 0 && idx < len(slot[0].tcpConns) {
+                        slot[0].tcpConns[idx].bytesRead += n
+                    }
+                })
+                let liveD = node_bridge.tempRootAt(vm, rmD)
+                if node_bridge.isCallable(vm, liveD) {
+                    var chunk = array(n, byte(0))
+                    node_bridge.memcpyAddr(node_bridge.bytesAddr(&chunk), node_bridge.bytesAddr(&rbuf), n)
+                    let bv = node_buffer.makeBufferFromBytes(vm, &chunk)
+                    var dArgs: []node_bridge.JsVal = [bv]
+                    node_bridge.clearExc(vm)
+                    match node_bridge.callFn(vm, useJit, jit, node_bridge.tempRootAt(vm, rmD), node_bridge.JS_UNDEF, &dArgs) {
+                        Ok(_) {}
+                        Err(msg) {
+                            if !envIsExiting() {
+                                match handleUncaughtError(vm, useJit, jit, &msg) {
+                                    Ok(_) {}
+                                    Err(e) { node_bridge.popTempRootsTo(vm, rmD); return Err(e) }
+                                }
+                            }
+                        }
+                    }
+                }
+                if envIsExiting() { break }
+            } else if n == 0 {
+                fired = true
+                node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                    if len(slot) == 0 || idx >= len(slot[0].tcpConns) || !slot[0].tcpConns[idx].alive { return }
+                    slot[0].tcpConns[idx].readClosed = true
+                    let want = slot[0].tcpConns[idx].epollMask & (~(node_env.EPOLL_IN | node_env.EPOLL_RDHUP))
+                    slot[0].tcpConns[idx].epollMask = want
+                    if slot[0].tcpConns[idx].fd >= 0 {
+                        let _m = slot[0].epollMod(slot[0].tcpConns[idx].fd, want)
+                    }
+                })
+                let liveEnd = node_bridge.tempRootAt(vm, rmEnd)
+                if node_bridge.isCallable(vm, liveEnd) {
+                    var empty: []node_bridge.JsVal = []
+                    node_bridge.clearExc(vm)
+                    match node_bridge.callFn(vm, useJit, jit, liveEnd, node_bridge.JS_UNDEF, &empty) {
+                        Ok(_) {}
+                        Err(msg) {
+                            if !envIsExiting() {
+                                match handleUncaughtError(vm, useJit, jit, &msg) {
+                                    Ok(_) {}
+                                    Err(e) { node_bridge.popTempRootsTo(vm, rmD); return Err(e) }
+                                }
+                            }
+                        }
+                    }
+                }
+                break
+            } else {
+                let e = -n
+                if e == LOOP_EINTR { continue }
+                if e == LOOP_EAGAIN { break }
+                fired = true
+                node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                    if len(slot) == 0 || idx >= len(slot[0].tcpConns) || !slot[0].tcpConns[idx].alive { return }
+                    slot[0].tcpConns[idx].readClosed = true
+                    let want = slot[0].tcpConns[idx].epollMask & (~(node_env.EPOLL_IN | node_env.EPOLL_RDHUP))
+                    slot[0].tcpConns[idx].epollMask = want
+                    if slot[0].tcpConns[idx].fd >= 0 {
+                        let _m = slot[0].epollMod(slot[0].tcpConns[idx].fd, want)
+                    }
+                })
+                let liveErr2 = node_bridge.tempRootAt(vm, rmErr2)
+                if node_bridge.isCallable(vm, liveErr2) {
+                    var eArgs: []node_bridge.JsVal = [node_bridge.valInt(i32(e))]
+                    node_bridge.clearExc(vm)
+                    match node_bridge.callFn(vm, useJit, jit, liveErr2, node_bridge.JS_UNDEF, &eArgs) {
+                        Ok(_) {}
+                        Err(msg) {
+                            if !envIsExiting() {
+                                match handleUncaughtError(vm, useJit, jit, &msg) {
+                                    Ok(_) {}
+                                    Err(e2) { node_bridge.popTempRootsTo(vm, rmD); return Err(e2) }
+                                }
+                            }
+                        }
+                    }
+                }
+                break
+            }
+        }
+        node_bridge.popTempRootsTo(vm, rmD)
+    }
+
+    return Ok(fired)
+}
+
+fn dispatchUdpRead(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit, idx: int): Result[bool, str] {
+    var fd = -1
+    var msgCb = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 || idx < 0 || idx >= len(slot[0].udpSockets) { return }
+        let u = &slot[0].udpSockets[idx]
+        if u.alive && !u.isClosed && u.fd >= 0 {
+            fd = u.fd
+            if u.onMessageHandle >= 0 { msgCb = slot[0].getHandle(u.onMessageHandle) }
+        }
+    })
+    if fd < 0 { return Ok(false) }
+
+    var fired = false
+    var buf = array(65536, byte(0))
+    var saBox = ffi.alloc(32)
+    let rmM = node_bridge.pushTempRoot(vm, msgCb)
+    while true {
+        var aliveNow = false
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) > 0 && idx < len(slot[0].udpSockets) && slot[0].udpSockets[idx].alive && !slot[0].udpSockets[idx].isClosed {
+                aliveNow = true
+            }
+        })
+        if !aliveNow { break }
+        var salen = 32
+        let n = cLoopRecvfrom(i32(fd), mut &buf, len(&buf), i32(0), saBox.ptr(), mut &salen)
+        if n < 0 {
+            let e = cLoopErrno()
+            if e == LOOP_EINTR { continue }
+            break
+        }
+        fired = true
+        let liveM = node_bridge.tempRootAt(vm, rmM)
+        if node_bridge.isCallable(vm, liveM) {
+            var chunk = array(n, byte(0))
+            if n > 0 {
+                node_bridge.memcpyAddr(node_bridge.bytesAddr(&chunk), node_bridge.bytesAddr(&buf), n)
+            }
+            var sa = array(32, byte(0))
+            for k in 0..32 { sa[k] = saBox.get(k) }
+            let famCode = int(sa[0]) | (int(sa[1]) << 8)
+            let port = (int(sa[2]) << 8) | int(sa[3])
+            let addrStr = if famCode == LOOP_AF_INET6 { loopFmtIpv6(&sa, 8) } else { loopFmtIpv4(&sa, 4) }
+            let famStr = if famCode == LOOP_AF_INET6 { "IPv6" } else { "IPv4" }
+            let bv = node_buffer.makeBufferFromBytes(vm, &chunk)
+            let rmB = node_bridge.pushTempRoot(vm, bv)
+            let av = node_bridge.newStr(vm, &addrStr)
+            let rmA = node_bridge.pushTempRoot(vm, av)
+            let fv = node_bridge.newStr(vm, famStr)
+            var mArgs: []node_bridge.JsVal = [
+                node_bridge.tempRootAt(vm, rmB),
+                node_bridge.tempRootAt(vm, rmA),
+                fv,
+                node_bridge.valInt(i32(port)),
+                node_bridge.valInt(i32(n))
+            ]
+            node_bridge.clearExc(vm)
+            let res = node_bridge.callFn(vm, useJit, jit, node_bridge.tempRootAt(vm, rmM), node_bridge.JS_UNDEF, &mArgs)
+            node_bridge.popTempRootsTo(vm, rmB)
+            match res {
+                Ok(_) {}
+                Err(msg) {
+                    if !envIsExiting() {
+                        match handleUncaughtError(vm, useJit, jit, &msg) {
+                            Ok(_) {}
+                            Err(e) { node_bridge.popTempRootsTo(vm, rmM); return Err(e) }
+                        }
+                    }
+                }
+            }
+        }
+        if envIsExiting() { break }
+    }
+    node_bridge.popTempRootsTo(vm, rmM)
+    return Ok(fired)
 }
 
 fn maybeFreeChildSlot(env: mut &node_env.NodeEnv, idx: int) {
@@ -408,6 +951,7 @@ fn pollEpollEvents(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.
 
     var firedAny = false
     for i in 0..int(n) {
+        let evMask = u32(readU32LeLoop(&evBuf, i * 12))
         let epIdx = readU64LeLoop(&evBuf, (i * 12) + 4)
         var kind = 0
         var slotIdx = -1
@@ -436,6 +980,21 @@ fn pollEpollEvents(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.
             }
         } else if kind == node_env.EPOLL_KIND_PIDFD {
             match dispatchChildExit(vm, useJit, jit, slotIdx) {
+                Ok(f) { if f { firedAny = true } }
+                Err(e) { return Err(e) }
+            }
+        } else if kind == node_env.EPOLL_KIND_TCP_LISTEN {
+            match dispatchTcpListen(vm, useJit, jit, slotIdx) {
+                Ok(f) { if f { firedAny = true } }
+                Err(e) { return Err(e) }
+            }
+        } else if kind == node_env.EPOLL_KIND_TCP_CONN {
+            match dispatchTcpConn(vm, useJit, jit, slotIdx, evMask) {
+                Ok(f) { if f { firedAny = true } }
+                Err(e) { return Err(e) }
+            }
+        } else if kind == node_env.EPOLL_KIND_UDP {
+            match dispatchUdpRead(vm, useJit, jit, slotIdx) {
                 Ok(f) { if f { firedAny = true } }
                 Err(e) { return Err(e) }
             }

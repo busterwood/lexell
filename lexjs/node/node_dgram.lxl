@@ -1,0 +1,454 @@
+// node_dgram: Node.js `node:dgram` backed by non-blocking Linux SOCK_DGRAM sockets
+// wired directly into `node_loop.lxl`'s `epoll` reactor (EPOLL_KIND_UDP).
+
+import "strings"
+import "ffi"
+import "./node_bridge"
+import "./node_env"
+import "./node_buffer"
+import "./node_events"
+import "./node_dns"
+import "./node_net"
+
+extern "c" fn cUdpSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
+extern "c" fn cUdpBind(fd: i32, sa: ptr, n: i32): i32 as "bind"
+extern "c" fn cUdpSendto(fd: i32, b: &[byte], n: int, flags: i32, sa: ptr, salen: i32): int as "sendto"
+extern "c" fn cUdpSetsockopt(fd: i32, level: i32, name: i32, v: mut &int, n: i32): i32 as "setsockopt"
+extern "c" fn cUdpGetsockname(fd: i32, sa: ptr, n: mut &int): i32 as "getsockname"
+extern "c" fn cUdpClose(fd: i32): i32 as "close"
+extern "c" fn cUdpErrno(): int as "lxl_errno"
+
+fn udpAddrToPtr(a: int): ptr {
+    var box = ffi.alloc(8)
+    for i in 0..8 { box.set(i, byte((a >> (i * 8)) & 0xFF)) }
+    return box.getPtr(0)
+}
+
+const UDP_AF_INET: i32 = 2
+const UDP_AF_INET6: i32 = 10
+const UDP_SOCK_DGRAM: i32 = 2
+const UDP_SOCK_NONBLOCK: i32 = 0x800
+const UDP_SOCK_CLOEXEC: i32 = 0x80000
+const UDP_SOL_SOCKET: i32 = 1
+const UDP_SO_BROADCAST: i32 = 6
+const UDP_IPPROTO_IP: i32 = 0
+const UDP_IP_TTL: i32 = 2
+const UDP_IPPROTO_IPV6: i32 = 41
+const UDP_IPV6_UNICAST_HOPS: i32 = 16
+const UDP_MSG_NOSIGNAL: i32 = 0x4000
+
+fn freeUdpSlot(env: mut &node_env.NodeEnv, idx: int) {
+    if idx < 0 || idx >= len(env.udpSockets) { return }
+    if !env.udpSockets[idx].alive { return }
+    if env.udpSockets[idx].fd >= 0 {
+        let fd = env.udpSockets[idx].fd
+        env.epollDel(fd)
+        let _c = cUdpClose(i32(fd))
+        env.udpSockets[idx].fd = -1
+    }
+    if env.udpSockets[idx].onMessageHandle >= 0 { let h = env.udpSockets[idx].onMessageHandle; env.freeHandle(h); env.udpSockets[idx].onMessageHandle = -1 }
+    if env.udpSockets[idx].onErrorHandle >= 0 { let h = env.udpSockets[idx].onErrorHandle; env.freeHandle(h); env.udpSockets[idx].onErrorHandle = -1 }
+    if env.udpSockets[idx].onCloseHandle >= 0 { let h = env.udpSockets[idx].onCloseHandle; env.freeHandle(h); env.udpSockets[idx].onCloseHandle = -1 }
+    if env.udpSockets[idx].hasRef {
+        env.udpSockets[idx].hasRef = false
+        if env.refIoHandles > 0 { env.refIoHandles -= 1 }
+    }
+    if env.activeIoHandles > 0 { env.activeIoHandles -= 1 }
+    env.udpSockets[idx].isClosed = true
+    env.udpSockets[idx].alive = false
+}
+
+fn ensureUdpBound(env: mut &node_env.NodeEnv, isV6: bool, host: &str, port: int): Result[int, int] {
+    var sa: []byte = []
+    var fam: i32 = if isV6 { UDP_AF_INET6 } else { UDP_AF_INET }
+    var saLen: i32 = if isV6 { i32(28) } else { i32(16) }
+    var target = host.clone()
+    if len(&target) == 0 {
+        target = if isV6 { "::" } else { "0.0.0.0" }
+    } else if node_dns.ipFamilyOf(&target) == 0 {
+        match node_dns.lookupHostNative(&target, if isV6 { 6 } else { 4 }) {
+            Ok(recs) { target = recs[0].addr.clone() }
+            Err(_) { return Err(99) }
+        }
+    }
+    if !node_net.buildSockAddrIp(&target, port, mut &sa, mut &fam, mut &saLen) {
+        return Err(22)
+    }
+    let fd = cUdpSocket(fam, UDP_SOCK_DGRAM | UDP_SOCK_NONBLOCK | UDP_SOCK_CLOEXEC, i32(0))
+    if fd < i32(0) { return Err(cUdpErrno()) }
+    if cUdpBind(fd, udpAddrToPtr(node_bridge.bytesAddr(&sa)), saLen) != i32(0) {
+        let e = cUdpErrno()
+        let _c = cUdpClose(fd)
+        return Err(e)
+    }
+    var idx = -1
+    for i in 0..len(env.udpSockets) {
+        if !env.udpSockets[i].alive { idx = i; break }
+    }
+    let ent = node_env.UdpSocketEntry{
+        alive: true, hasRef: true, isClosed: false, isV6: fam == UDP_AF_INET6,
+        fd: int(fd), onMessageHandle: -1, onErrorHandle: -1, onCloseHandle: -1
+    }
+    if idx < 0 {
+        idx = len(env.udpSockets)
+        append(mut &env.udpSockets, ent)
+    } else {
+        env.udpSockets[idx] = ent
+    }
+    if !env.epollAdd(int(fd), node_env.EPOLL_IN, node_env.EPOLL_KIND_UDP, idx) {
+        env.udpSockets[idx].alive = false
+        env.udpSockets[idx].fd = -1
+        let _c = cUdpClose(fd)
+        return Err(22)
+    }
+    env.activeIoHandles += 1
+    env.refIoHandles += 1
+    return Ok(idx)
+}
+
+pub fn dispatchDgram(vm: mut &node_bridge.Vm, hostId: int, thisVal: node_bridge.JsVal, args: &[node_bridge.JsVal]): node_bridge.JsVal {
+    let _tv = thisVal
+
+    // NHF_UDP_BIND(isV6, address, port) -> slotIdx
+    if hostId == node_env.NHF_UDP_BIND {
+        let isV6 = len(args) >= 1 && node_bridge.isBool(args[0]) && node_bridge.asBool(args[0])
+        let addr = if len(args) >= 2 && node_bridge.isStr(args[1]) { node_bridge.valToStr(vm, args[1]) } else { "" }
+        let port = if len(args) >= 3 && node_bridge.isNumber(args[2]) { int(node_bridge.toI32(vm, args[2])) } else { 0 }
+        var outIdx = -1
+        var outErr = 0
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { outErr = 22; return }
+            match ensureUdpBound(mut &slot[0], isV6, &addr, port) {
+                Ok(i) { outIdx = i }
+                Err(e) { outErr = e }
+            }
+        })
+        if outErr != 0 {
+            let msg = "bind ERR_" + intToStr(outErr)
+            let errV = node_bridge.makeError(vm, "Error", &msg)
+            let rm = node_bridge.pushTempRoot(vm, errV)
+            node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "errno", node_bridge.valInt(i32(-outErr)))
+            node_bridge.setExc(vm, node_bridge.tempRootAt(vm, rm))
+            node_bridge.popTempRootsTo(vm, rm)
+            return node_bridge.JS_UNDEF
+        }
+        return node_bridge.valInt(i32(outIdx))
+    }
+
+    // NHF_UDP_BIND_CB(slotIdx, onMsg, onErr, onClose)
+    if hostId == node_env.NHF_UDP_BIND_CB {
+        if len(args) < 4 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].udpSockets) || !slot[0].udpSockets[idx].alive { return }
+            if slot[0].udpSockets[idx].onMessageHandle >= 0 { let h = slot[0].udpSockets[idx].onMessageHandle; slot[0].freeHandle(h) }
+            if slot[0].udpSockets[idx].onErrorHandle >= 0 { let h = slot[0].udpSockets[idx].onErrorHandle; slot[0].freeHandle(h) }
+            if slot[0].udpSockets[idx].onCloseHandle >= 0 { let h = slot[0].udpSockets[idx].onCloseHandle; slot[0].freeHandle(h) }
+            slot[0].udpSockets[idx].onMessageHandle = if node_bridge.isCallable(vm, args[1]) { slot[0].allocHandle(args[1]) } else { -1 }
+            slot[0].udpSockets[idx].onErrorHandle = if node_bridge.isCallable(vm, args[2]) { slot[0].allocHandle(args[2]) } else { -1 }
+            slot[0].udpSockets[idx].onCloseHandle = if node_bridge.isCallable(vm, args[3]) { slot[0].allocHandle(args[3]) } else { -1 }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    // NHF_UDP_SEND(slotIdx, buf, port, address) -> bytesSent | -errno
+    if hostId == node_env.NHF_UDP_SEND {
+        if len(args) < 4 { return node_bridge.valInt(i32(-22)) }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        let port = int(node_bridge.toI32(vm, args[2]))
+        var host = node_bridge.valToStr(vm, args[3])
+        if len(&host) == 0 { host = "127.0.0.1" }
+        if node_dns.ipFamilyOf(&host) == 0 {
+            match node_dns.lookupHostNative(&host, 0) {
+                Ok(recs) { host = recs[0].addr.clone() }
+                Err(_) { return node_bridge.valInt(i32(-99)) }
+            }
+        }
+        var sa: []byte = []
+        var fam: i32 = UDP_AF_INET
+        var saLen: i32 = i32(16)
+        if !node_net.buildSockAddrIp(&host, port, mut &sa, mut &fam, mut &saLen) {
+            return node_bridge.valInt(i32(-22))
+        }
+        var payload: []byte = []
+        match node_bridge.rawByteView(vm, args[1]) {
+            Some(rv) {
+                let n = rv.byteLength
+                if n > 0 {
+                    payload = array(n, byte(0))
+                    node_bridge.memcpyAddr(node_bridge.bytesAddr(&payload), rv.viewAddr(), n)
+                }
+            }
+            None {
+                let s = node_bridge.valToStr(vm, args[1])
+                payload = strToBytes(&s)
+            }
+        }
+        var res = 0
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].udpSockets) || !slot[0].udpSockets[idx].alive || slot[0].udpSockets[idx].fd < 0 {
+                res = -9
+                return
+            }
+            let sent = cUdpSendto(i32(slot[0].udpSockets[idx].fd), &payload, len(&payload), i32(UDP_MSG_NOSIGNAL), udpAddrToPtr(node_bridge.bytesAddr(&sa)), saLen)
+            if sent < 0 { res = -cUdpErrno() } else { res = sent }
+        })
+        return node_bridge.valInt(i32(res))
+    }
+
+    if hostId == node_env.NHF_UDP_ADDR {
+        if len(args) < 1 { return node_bridge.JS_NULL }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        var fd = -1
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) > 0 && idx >= 0 && idx < len(slot[0].udpSockets) && slot[0].udpSockets[idx].alive {
+                fd = slot[0].udpSockets[idx].fd
+            }
+        })
+        if fd < 0 { return node_bridge.JS_NULL }
+        var saBox = ffi.alloc(32)
+        var slen = 32
+        if cUdpGetsockname(i32(fd), saBox.ptr(), mut &slen) != i32(0) { return node_bridge.JS_NULL }
+        var sa = array(32, byte(0))
+        for k in 0..32 { sa[k] = saBox.get(k) }
+        let fam = int(sa[0]) | (int(sa[1]) << 8)
+        let port = (int(sa[2]) << 8) | int(sa[3])
+        let addrStr = if fam == int(UDP_AF_INET6) { node_dns.formatIpv6Bytes(&sa, 8) } else { node_dns.formatIpv4Bytes(&sa, 4) }
+        let famStr = if fam == int(UDP_AF_INET6) { "IPv6" } else { "IPv4" }
+        let objOff = node_bridge.newPlainObj(vm)
+        let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(objOff))
+        let live = node_bridge.asIdx(node_bridge.tempRootAt(vm, rm))
+        node_bridge.setPropNamed(vm, live, "address", node_bridge.newStr(vm, &addrStr))
+        node_bridge.setPropNamed(vm, live, "family", node_bridge.newStr(vm, famStr))
+        node_bridge.setPropNamed(vm, live, "port", node_bridge.valInt(i32(port)))
+        let out = node_bridge.tempRootAt(vm, rm)
+        node_bridge.popTempRootsTo(vm, rm)
+        return out
+    }
+
+    if hostId == node_env.NHF_UDP_CLOSE {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) > 0 { freeUdpSlot(mut &slot[0], idx) }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_UDP_SET_BROADCAST {
+        if len(args) < 2 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        var on = if node_bridge.isBool(args[1]) && node_bridge.asBool(args[1]) { 1 } else { 0 }
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) > 0 && idx >= 0 && idx < len(slot[0].udpSockets) && slot[0].udpSockets[idx].alive && slot[0].udpSockets[idx].fd >= 0 {
+                let _r = cUdpSetsockopt(i32(slot[0].udpSockets[idx].fd), UDP_SOL_SOCKET, UDP_SO_BROADCAST, mut &on, i32(4))
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_UDP_SET_TTL {
+        if len(args) < 2 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        var ttl = int(node_bridge.toI32(vm, args[1]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) > 0 && idx >= 0 && idx < len(slot[0].udpSockets) && slot[0].udpSockets[idx].alive && slot[0].udpSockets[idx].fd >= 0 {
+                let fd = i32(slot[0].udpSockets[idx].fd)
+                if slot[0].udpSockets[idx].isV6 {
+                    let _r = cUdpSetsockopt(fd, UDP_IPPROTO_IPV6, UDP_IPV6_UNICAST_HOPS, mut &ttl, i32(4))
+                } else {
+                    let _r = cUdpSetsockopt(fd, UDP_IPPROTO_IP, UDP_IP_TTL, mut &ttl, i32(4))
+                }
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_UDP_REF || hostId == node_env.NHF_UDP_UNREF {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        let wantRef = hostId == node_env.NHF_UDP_REF
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].udpSockets) || !slot[0].udpSockets[idx].alive { return }
+            if wantRef && !slot[0].udpSockets[idx].hasRef {
+                slot[0].udpSockets[idx].hasRef = true
+                slot[0].refIoHandles += 1
+            } else if !wantRef && slot[0].udpSockets[idx].hasRef {
+                slot[0].udpSockets[idx].hasRef = false
+                if slot[0].refIoHandles > 0 { slot[0].refIoHandles -= 1 }
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    return node_bridge.JS_UNDEF
+}
+
+fn dgramJsSource(): str {
+    var L: []str = [
+        "(function(EventEmitter, Buffer, native) {",
+        "'use strict';",
+        "class Socket extends EventEmitter {",
+        "  constructor(type, listener) {",
+        "    super();",
+        "    this._type = type === 'udp6' ? 'udp6' : 'udp4';",
+        "    this._isV6 = this._type === 'udp6';",
+        "    this._slot = -1;",
+        "    this._closed = false;",
+        "    this._refd = true;",
+        "    if (typeof listener === 'function') this.on('message', listener);",
+        "  }",
+        "  _ensureSlot(address, port) {",
+        "    if (this._slot >= 0) return this._slot;",
+        "    var slot = native.bind(this._isV6, address || (this._isV6 ? '::' : '0.0.0.0'), port | 0);",
+        "    this._slot = slot;",
+        "    var self = this;",
+        "    native.bindCb(slot,",
+        "      function(buf, addr, fam, p, size) {",
+        "        self.emit('message', buf, { address: addr, family: fam, port: p, size: size });",
+        "      },",
+        "      function(errno) { self.emit('error', new Error('dgram error ' + errno)); },",
+        "      function() {}",
+        "    );",
+        "    if (!this._refd) native.unref(slot);",
+        "    return slot;",
+        "  }",
+        "  bind() {",
+        "    var args = arguments;",
+        "    var port = 0, address = this._isV6 ? '::' : '0.0.0.0', cb = null;",
+        "    if (typeof args[0] === 'object' && args[0] !== null) {",
+        "      port = args[0].port | 0;",
+        "      if (args[0].address) address = args[0].address;",
+        "      if (typeof args[1] === 'function') cb = args[1];",
+        "    } else {",
+        "      if (typeof args[0] === 'number') port = args[0] | 0;",
+        "      else if (typeof args[0] === 'function') cb = args[0];",
+        "      if (typeof args[1] === 'string') { address = args[1]; if (typeof args[2] === 'function') cb = args[2]; }",
+        "      else if (typeof args[1] === 'function') cb = args[1];",
+        "    }",
+        "    if (cb) this.once('listening', cb);",
+        "    var self = this;",
+        "    try {",
+        "      this._ensureSlot(address, port);",
+        "    } catch (e) {",
+        "      process.nextTick(function() { self.emit('error', e); });",
+        "      return this;",
+        "    }",
+        "    process.nextTick(function() { if (!self._closed) self.emit('listening'); });",
+        "    return this;",
+        "  }",
+        "  send(msg, offset, length, port, address, cb) {",
+        "    if (this._closed) { if (typeof cb === 'function') cb(new Error('Socket is closed')); return; }",
+        "    var buf;",
+        "    if (Array.isArray(msg)) {",
+        "      buf = Buffer.concat(msg.map(function(m) { return Buffer.isBuffer(m) ? m : Buffer.from(m); }));",
+        "      port = offset; address = length; cb = arguments[3];",
+        "    } else if (typeof offset === 'number' && typeof length === 'number' && typeof port === 'number') {",
+        "      var base = Buffer.isBuffer(msg) ? msg : (msg instanceof Uint8Array ? Buffer.from(msg.buffer, msg.byteOffset, msg.byteLength) : Buffer.from(String(msg)));",
+        "      buf = base.subarray(offset, offset + length);",
+        "    } else {",
+        "      cb = port; address = length; port = offset;",
+        "      buf = Buffer.isBuffer(msg) ? msg : (msg instanceof Uint8Array ? Buffer.from(msg.buffer, msg.byteOffset, msg.byteLength) : Buffer.from(String(msg)));",
+        "    }",
+        "    if (typeof address === 'function') { cb = address; address = this._isV6 ? '::1' : '127.0.0.1'; }",
+        "    if (!address) address = this._isV6 ? '::1' : '127.0.0.1';",
+        "    if (this._slot < 0) {",
+        "      try { this._ensureSlot(this._isV6 ? '::' : '0.0.0.0', 0); } catch (e) { if (typeof cb === 'function') process.nextTick(function() { cb(e); }); else this.emit('error', e); return; }",
+        "      var self0 = this;",
+        "      process.nextTick(function() { if (!self0._closed) self0.emit('listening'); });",
+        "    }",
+        "    var n = native.send(this._slot, buf, port | 0, address);",
+        "    if (n < 0) {",
+        "      var err = new Error('send ERR_' + (-n)); err.errno = n; err.syscall = 'send';",
+        "      if (typeof cb === 'function') process.nextTick(function() { cb(err); });",
+        "      else this.emit('error', err);",
+        "    } else if (typeof cb === 'function') {",
+        "      process.nextTick(function() { cb(null, n); });",
+        "    }",
+        "  }",
+        "  address() {",
+        "    if (this._slot < 0) throw new Error('ERR_SOCKET_BAD_PORT');",
+        "    return native.addr(this._slot);",
+        "  }",
+        "  setBroadcast(flag) { if (this._slot >= 0) native.setBroadcast(this._slot, !!flag); }",
+        "  setTTL(ttl) { if (this._slot >= 0) native.setTTL(this._slot, ttl | 0); return ttl; }",
+        "  ref() { this._refd = true; if (this._slot >= 0) native.ref(this._slot); return this; }",
+        "  unref() { this._refd = false; if (this._slot >= 0) native.unref(this._slot); return this; }",
+        "  close(cb) {",
+        "    if (typeof cb === 'function') this.once('close', cb);",
+        "    if (this._closed) return this;",
+        "    this._closed = true;",
+        "    if (this._slot >= 0) { native.close(this._slot); this._slot = -1; }",
+        "    var self = this;",
+        "    process.nextTick(function() { self.emit('close'); });",
+        "    return this;",
+        "  }",
+        "}",
+        "function createSocket(typeOrOpts, cb) {",
+        "  var type = typeof typeOrOpts === 'string' ? typeOrOpts : (typeOrOpts && typeOrOpts.type) || 'udp4';",
+        "  return new Socket(type, cb);",
+        "}",
+        "var mod = { Socket: Socket, createSocket: createSocket };",
+        "mod.default = mod;",
+        "return mod;",
+        "})"
+    ]
+    return strings.join(&L, "\n")
+}
+
+pub fn ensureDgramModule(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    var cached = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { cached = slot[0].dgramModVal }
+    })
+    if node_bridge.isObj(cached) { return cached }
+
+    let ee = node_events.ensureEventEmitter(vm)
+    let rmEe = node_bridge.pushTempRoot(vm, ee)
+    let bufCtor = node_buffer.ensureBuffer(vm)
+    let rmBuf = node_bridge.pushTempRoot(vm, bufCtor)
+
+    let natOff = node_bridge.newOldPlainObj(vm)
+    let rmNat = node_bridge.pushTempRoot(vm, node_bridge.valObj(natOff))
+    let liveNat = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmNat))
+    node_bridge.installHostMethod(vm, liveNat, "bind", node_env.NHF_UDP_BIND)
+    node_bridge.installHostMethod(vm, liveNat, "bindCb", node_env.NHF_UDP_BIND_CB)
+    node_bridge.installHostMethod(vm, liveNat, "send", node_env.NHF_UDP_SEND)
+    node_bridge.installHostMethod(vm, liveNat, "addr", node_env.NHF_UDP_ADDR)
+    node_bridge.installHostMethod(vm, liveNat, "close", node_env.NHF_UDP_CLOSE)
+    node_bridge.installHostMethod(vm, liveNat, "setBroadcast", node_env.NHF_UDP_SET_BROADCAST)
+    node_bridge.installHostMethod(vm, liveNat, "setTTL", node_env.NHF_UDP_SET_TTL)
+    node_bridge.installHostMethod(vm, liveNat, "ref", node_env.NHF_UDP_REF)
+    node_bridge.installHostMethod(vm, liveNat, "unref", node_env.NHF_UDP_UNREF)
+
+    let src = dgramJsSource()
+    var factory = node_bridge.JS_UNDEF
+    match node_bridge.evalScriptUrl(vm, &src, "node:dgram") {
+        Ok(f) { factory = f }
+        Err(e) {
+            node_bridge.popTempRootsTo(vm, rmEe)
+            return node_bridge.throwErr(vm, &e)
+        }
+    }
+    let rmF = node_bridge.pushTempRoot(vm, factory)
+    let args: []node_bridge.JsVal = [
+        node_bridge.tempRootAt(vm, rmEe),
+        node_bridge.tempRootAt(vm, rmBuf),
+        node_bridge.tempRootAt(vm, rmNat)
+    ]
+    match node_bridge.callVal(vm, node_bridge.tempRootAt(vm, rmF), node_bridge.JS_UNDEF, &args) {
+        Ok(modV) {
+            let rmM = node_bridge.pushTempRoot(vm, modV)
+            let out = node_bridge.tempRootAt(vm, rmM)
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) > 0 { slot[0].dgramModVal = out }
+            })
+            node_bridge.popTempRootsTo(vm, rmEe)
+            return out
+        }
+        Err(e) {
+            node_bridge.popTempRootsTo(vm, rmEe)
+            return node_bridge.throwErr(vm, &e)
+        }
+    }
+}

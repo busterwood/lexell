@@ -1,0 +1,460 @@
+// node_dns: Node.js `node:dns` and `node:dns/promises`.
+// Fast path for numeric IPv4/IPv6 literals and `localhost`, plus libc `getaddrinfo`
+// for general hostnames and A/AAAA resolution. Lazy-compiled on first import/require.
+
+import "strings"
+import "ffi"
+import "./node_bridge"
+import "./node_env"
+
+extern "c" fn cDnsGetAddrInfo(node: &str, service: ptr, hints: ptr, res: mut &ptr): i32 as "getaddrinfo"
+extern "c" fn cDnsFreeAddrInfo(res: ptr) as "freeaddrinfo"
+extern "c" fn cDnsErrno(): int as "lxl_errno"
+
+const DNS_AF_UNSPEC: int = 0
+const DNS_AF_INET: int   = 2
+const DNS_AF_INET6: int  = 10
+const DNS_SOCK_STREAM: int = 1
+const DNS_EAI_NONAME: int = -2
+const DNS_EAI_NODATA: int = -5
+const DNS_EAI_SYSTEM: int = -11
+
+fn dnsDigitsOf(s: &str): int {
+    if len(s) == 0 || len(s) > 3 { return -1 }
+    var n = 0
+    for i in 0..len(s) {
+        let c = strByte(s, i)
+        if c < byte('0') || c > byte('9') { return -1 }
+        n = n * 10 + int(c - byte('0'))
+    }
+    if len(s) > 1 && strByte(s, 0) == byte('0') { return -1 }
+    return if n <= 255 { n } else { -1 }
+}
+
+fn dnsHexVal(c: byte): int {
+    if c >= byte('0') && c <= byte('9') { return int(c - byte('0')) }
+    if c >= byte('a') && c <= byte('f') { return int(c - byte('a')) + 10 }
+    if c >= byte('A') && c <= byte('F') { return int(c - byte('A')) + 10 }
+    return -1
+}
+
+pub fn isIpv4Str(s: &str): bool {
+    if len(s) < 7 || len(s) > 15 { return false }
+    var part = 0
+    var start = 0
+    for i in 0..len(s) + 1 {
+        if i == len(s) || strByte(s, i) == byte('.') {
+            if part > 3 { return false }
+            let seg = strSlice(s, start, i)
+            if dnsDigitsOf(&seg) < 0 { return false }
+            part += 1
+            start = i + 1
+        }
+    }
+    return part == 4
+}
+
+fn parseGroups6(s: &str, countOut: mut &int, allowV4Tail: bool): bool {
+    if len(s) == 0 {
+        countOut = 0
+        return true
+    }
+    var cnt = 0
+    var start = 0
+    for i in 0..len(s) + 1 {
+        if i == len(s) || strByte(s, i) == byte(':') {
+            let g = strSlice(s, start, i)
+            if i == len(s) && allowV4Tail && strings.contains(&g, ".") {
+                if !isIpv4Str(&g) { return false }
+                cnt += 2
+                countOut = cnt
+                return true
+            }
+            if len(&g) == 0 || len(&g) > 4 { return false }
+            for k in 0..len(&g) {
+                if dnsHexVal(strByte(&g, k)) < 0 { return false }
+            }
+            cnt += 1
+            start = i + 1
+        }
+    }
+    countOut = cnt
+    return true
+}
+
+pub fn isIpv6Str(raw: &str): bool {
+    var s = raw.clone()
+    let pct = strings.indexOf(&s, "%", 0)
+    if pct >= 0 {
+        if pct == 0 || pct == len(&s) - 1 { return false }
+        s = strSlice(&s, 0, pct)
+    }
+    if len(&s) < 2 || !strings.contains(&s, ":") { return false }
+    var gap = -1
+    for i in 0..len(&s) - 1 {
+        if strByte(&s, i) == byte(':') && strByte(&s, i + 1) == byte(':') {
+            gap = i
+            break
+        }
+    }
+    if gap < 0 {
+        var n = 0
+        return parseGroups6(&s, mut &n, true) && n == 8
+    }
+    let left = strSlice(&s, 0, gap)
+    let right = strSlice(&s, gap + 2, len(&s))
+    if strings.contains(&right, "::") { return false }
+    var ln = 0
+    var rn = 0
+    if !parseGroups6(&left, mut &ln, false) || !parseGroups6(&right, mut &rn, true) { return false }
+    return ln + rn <= 7
+}
+
+pub fn ipFamilyOf(s: &str): int {
+    if isIpv4Str(s) { return 4 }
+    if isIpv6Str(s) { return 6 }
+    return 0
+}
+
+fn hexWord(v: int): str {
+    let ds = "0123456789abcdef"
+    if v == 0 { return "0" }
+    var out = ""
+    var n = v
+    while n > 0 {
+        out = strSlice(ds, n % 16, n % 16 + 1) + out
+        n = n / 16
+    }
+    return out
+}
+
+pub fn formatIpv4Bytes(b: &[byte], off: int): str {
+    return intToStr(int(b[off])) + "." + intToStr(int(b[off + 1])) + "." +
+           intToStr(int(b[off + 2])) + "." + intToStr(int(b[off + 3]))
+}
+
+pub fn formatIpv6Bytes(b: &[byte], off: int): str {
+    var g = array(8, 0)
+    for i in 0..8 {
+        g[i] = (int(b[off + 2 * i]) << 8) | int(b[off + 2 * i + 1])
+    }
+    var mapped = g[5] == 0xffff
+    for i in 0..5 {
+        if g[i] != 0 { mapped = false }
+    }
+    if mapped {
+        return "::ffff:" + intToStr(int(b[off + 12])) + "." + intToStr(int(b[off + 13])) + "." +
+               intToStr(int(b[off + 14])) + "." + intToStr(int(b[off + 15]))
+    }
+    var best = -1
+    var bestLen = 1
+    var i = 0
+    while i < 8 {
+        if g[i] == 0 {
+            var j = i
+            while j < 8 && g[j] == 0 { j += 1 }
+            if j - i > bestLen {
+                best = i
+                bestLen = j - i
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    var s = ""
+    i = 0
+    while i < 8 {
+        if i == best {
+            s += "::"
+            i += bestLen
+        } else {
+            if i > 0 && i != best + bestLen { s += ":" }
+            s += hexWord(g[i])
+            i += 1
+        }
+    }
+    return s
+}
+
+pub type DnsRec = value record {
+    pub addr: str
+    pub fam: int
+}
+
+fn pushUniqueRec(out: mut &[]DnsRec, addr: str, fam: int) {
+    for i in 0..len(out) {
+        if out[i].addr == addr && out[i].fam == fam { return }
+    }
+    append(mut &out, DnsRec{addr: addr, fam: fam})
+}
+
+pub fn lookupHostNative(host: &str, family: int): Result[[]DnsRec, str] {
+    if len(host) == 0 {
+        return Err("ENOTFOUND")
+    }
+    // Fast path 1: IP literal
+    let litFam = ipFamilyOf(host)
+    if litFam != 0 {
+        if family != 0 && family != litFam {
+            return Err("ENOTFOUND")
+        }
+        return Ok([DnsRec{addr: host.clone(), fam: litFam}])
+    }
+    // Fast path 2: localhost
+    let lower = strings.toLowerAscii(host)
+    if lower == "localhost" {
+        if family == 4 {
+            return Ok([DnsRec{addr: "127.0.0.1", fam: 4}])
+        }
+        if family == 6 {
+            return Ok([DnsRec{addr: "::1", fam: 6}])
+        }
+        return Ok([DnsRec{addr: "127.0.0.1", fam: 4}, DnsRec{addr: "::1", fam: 6}])
+    }
+
+    // General path: libc getaddrinfo
+    var hints = ffi.alloc(48)
+    let wantFam = if family == 4 { DNS_AF_INET } else if family == 6 { DNS_AF_INET6 } else { DNS_AF_UNSPEC }
+    hints.setI32(1, i32(wantFam))
+    hints.setI32(2, i32(DNS_SOCK_STREAM))
+    var res = nullPtr()
+    let r = int(cDnsGetAddrInfo(host, nullPtr(), hints.ptr(), mut &res))
+    if r != 0 {
+        if r == DNS_EAI_NONAME { return Err("ENOTFOUND") }
+        if r == DNS_EAI_NODATA { return Err("ENODATA") }
+        if r == DNS_EAI_SYSTEM {
+            let _e = cDnsErrno()
+            return Err("EAI_FAIL")
+        }
+        return Err("EAI_AGAIN")
+    }
+    var out: []DnsRec = []
+    var p = res
+    var b16 = array(16, byte(0))
+    while !isNull(p) {
+        let fam = int(ffi.peekI32(p, 1))
+        let sa = ffi.peekPtr(p, 3)
+        if !isNull(sa) {
+            if fam == DNS_AF_INET && (family == 0 || family == 4) {
+                for k in 0..4 { b16[k] = ffi.peek(sa, 4 + k) }
+                pushUniqueRec(mut &out, formatIpv4Bytes(&b16, 0), 4)
+            } else if fam == DNS_AF_INET6 && (family == 0 || family == 6) {
+                for k in 0..16 { b16[k] = ffi.peek(sa, 8 + k) }
+                pushUniqueRec(mut &out, formatIpv6Bytes(&b16, 0), 6)
+            }
+        }
+        p = ffi.peekPtr(p, 5)
+    }
+    cDnsFreeAddrInfo(res)
+    if len(out) == 0 {
+        return Err("ENOTFOUND")
+    }
+    return Ok(out)
+}
+
+pub fn dispatchDns(vm: mut &node_bridge.Vm, hostId: int, thisVal: node_bridge.JsVal, args: &[node_bridge.JsVal]): node_bridge.JsVal {
+    let _tv = thisVal
+    if hostId == node_env.NHF_DNS_LOOKUP || hostId == node_env.NHF_DNS_RESOLVE {
+        if len(args) < 1 || !node_bridge.isStr(args[0]) {
+            return node_bridge.throwCodedError(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"hostname\" argument must be of type string")
+        }
+        let host = node_bridge.valToStr(vm, args[0])
+        let family = if len(args) >= 2 && node_bridge.isNumber(args[1]) { int(node_bridge.toI32(vm, args[1])) } else { 0 }
+        match lookupHostNative(&host, family) {
+            Ok(recs) {
+                let arrOff = node_bridge.newArray(vm, len(recs))
+                let rmArr = node_bridge.pushTempRoot(vm, node_bridge.valObj(arrOff))
+                for i in 0..len(recs) {
+                    let objOff = node_bridge.newPlainObj(vm)
+                    let rmObj = node_bridge.pushTempRoot(vm, node_bridge.valObj(objOff))
+                    let av = node_bridge.newStr(vm, &recs[i].addr)
+                    let liveObj = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmObj))
+                    node_bridge.setPropNamed(vm, liveObj, "address", av)
+                    node_bridge.setPropNamed(vm, liveObj, "family", node_bridge.valInt(i32(recs[i].fam)))
+                    node_bridge.arrSet(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmArr)), i, node_bridge.tempRootAt(vm, rmObj))
+                    node_bridge.popTempRootsTo(vm, rmObj)
+                }
+                let out = node_bridge.tempRootAt(vm, rmArr)
+                node_bridge.popTempRootsTo(vm, rmArr)
+                return out
+            }
+            Err(code) {
+                let msg = "getaddrinfo " + code + " " + host
+                let errV = node_bridge.makeError(vm, "Error", &msg)
+                let rmE = node_bridge.pushTempRoot(vm, errV)
+                let cv = node_bridge.newStr(vm, &code)
+                let liveE = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmE))
+                node_bridge.setPropNamed(vm, liveE, "code", cv)
+                node_bridge.setPropNamed(vm, liveE, "errno", node_bridge.valInt(i32(-3008)))
+                node_bridge.setPropNamed(vm, liveE, "syscall", node_bridge.newStr(vm, "getaddrinfo"))
+                node_bridge.setPropNamed(vm, liveE, "hostname", node_bridge.newStr(vm, &host))
+                let out = node_bridge.tempRootAt(vm, rmE)
+                node_bridge.popTempRootsTo(vm, rmE)
+                node_bridge.setExc(vm, out)
+                return node_bridge.JS_UNDEF
+            }
+        }
+    }
+    return node_bridge.JS_UNDEF
+}
+
+fn dnsJsSource(): str {
+    var L: []str = [
+        "(function(nativeLookup, nativeResolve) {",
+        "'use strict';",
+        "var defaultServers = ['127.0.0.53'];",
+        "function normalizeFamily(opts) {",
+        "  if (typeof opts === 'number') return opts;",
+        "  if (opts && typeof opts === 'object') {",
+        "    if (opts.family === 4 || opts.family === 6 || opts.family === 0) return opts.family;",
+        "    if (opts.family === 'IPv4') return 4;",
+        "    if (opts.family === 'IPv6') return 6;",
+        "  }",
+        "  return 0;",
+        "}",
+        "function doLookup(hostname, options, callback) {",
+        "  var opts = options;",
+        "  var cb = callback;",
+        "  if (typeof opts === 'function') { cb = opts; opts = {}; }",
+        "  if (typeof cb !== 'function') throw new TypeError('The \"callback\" argument must be of type function');",
+        "  var fam = normalizeFamily(opts);",
+        "  var all = !!(opts && typeof opts === 'object' && opts.all);",
+        "  if (typeof hostname !== 'string') {",
+        "    var te = new TypeError('The \"hostname\" argument must be of type string');",
+        "    te.code = 'ERR_INVALID_ARG_TYPE';",
+        "    throw te;",
+        "  }",
+        "  if (hostname === '') {",
+        "    process.nextTick(function() { cb(null, all ? [] : null, fam || 4); });",
+        "    return {};",
+        "  }",
+        "  process.nextTick(function() {",
+        "    var res, err = null;",
+        "    try { res = nativeLookup(hostname, fam); } catch (e) { err = e; }",
+        "    if (err) { cb(err); return; }",
+        "    if (all) { cb(null, res); }",
+        "    else { cb(null, res[0].address, res[0].family); }",
+        "  });",
+        "  return {};",
+        "}",
+        "function doResolve(hostname, fam, cb) {",
+        "  if (typeof cb !== 'function') throw new TypeError('The \"callback\" argument must be of type function');",
+        "  process.nextTick(function() {",
+        "    var res, err = null;",
+        "    try { res = nativeResolve(hostname, fam); } catch (e) { err = e; }",
+        "    if (err) { cb(err); return; }",
+        "    cb(null, res.map(function(r) { return r.address; }));",
+        "  });",
+        "}",
+        "function resolve4(hostname, options, cb) {",
+        "  if (typeof options === 'function') { cb = options; }",
+        "  doResolve(hostname, 4, cb);",
+        "}",
+        "function resolve6(hostname, options, cb) {",
+        "  if (typeof options === 'function') { cb = options; }",
+        "  doResolve(hostname, 6, cb);",
+        "}",
+        "function resolve(hostname, rrtype, cb) {",
+        "  if (typeof rrtype === 'function') { cb = rrtype; rrtype = 'A'; }",
+        "  if (rrtype === 'AAAA') { doResolve(hostname, 6, cb); return; }",
+        "  doResolve(hostname, 4, cb);",
+        "}",
+        "function getServers() { return defaultServers.slice(); }",
+        "function setServers(list) { if (Array.isArray(list)) defaultServers = list.slice(); }",
+        "var promises = {",
+        "  lookup: function(hostname, options) {",
+        "    return new Promise(function(resolveP, rejectP) {",
+        "      var fam = normalizeFamily(options);",
+        "      var all = !!(options && typeof options === 'object' && options.all);",
+        "      if (hostname === '') { resolveP(all ? [] : { address: null, family: fam || 4 }); return; }",
+        "      process.nextTick(function() {",
+        "        try {",
+        "          var res = nativeLookup(hostname, fam);",
+        "          if (all) resolveP(res);",
+        "          else resolveP({ address: res[0].address, family: res[0].family });",
+        "        } catch (e) { rejectP(e); }",
+        "      });",
+        "    });",
+        "  },",
+        "  resolve4: function(hostname) {",
+        "    return new Promise(function(resolveP, rejectP) {",
+        "      resolve4(hostname, function(err, addrs) { if (err) rejectP(err); else resolveP(addrs); });",
+        "    });",
+        "  },",
+        "  resolve6: function(hostname) {",
+        "    return new Promise(function(resolveP, rejectP) {",
+        "      resolve6(hostname, function(err, addrs) { if (err) rejectP(err); else resolveP(addrs); });",
+        "    });",
+        "  },",
+        "  resolve: function(hostname, rrtype) {",
+        "    return new Promise(function(resolveP, rejectP) {",
+        "      resolve(hostname, rrtype || 'A', function(err, addrs) { if (err) rejectP(err); else resolveP(addrs); });",
+        "    });",
+        "  },",
+        "  getServers: getServers,",
+        "  setServers: setServers,",
+        "  ADDRCONFIG: 1024, V4MAPPED: 2048, ALL: 256",
+        "};",
+        "promises.default = promises;",
+        "var mod = {",
+        "  lookup: doLookup,",
+        "  resolve: resolve,",
+        "  resolve4: resolve4,",
+        "  resolve6: resolve6,",
+        "  getServers: getServers,",
+        "  setServers: setServers,",
+        "  promises: promises,",
+        "  ADDRCONFIG: 1024, V4MAPPED: 2048, ALL: 256,",
+        "  NODATA: 'ENODATA', NOTFOUND: 'ENOTFOUND', FORMERR: 'EFORMERR',",
+        "  SERVFAIL: 'ESERVFAIL', REFUSED: 'EREFUSED', BADQUERY: 'EBADQUERY'",
+        "};",
+        "mod.default = mod;",
+        "return mod;",
+        "})"
+    ]
+    return strings.join(&L, "\n")
+}
+
+pub fn ensureDnsModule(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    var cached = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { cached = slot[0].dnsModVal }
+    })
+    if node_bridge.isObj(cached) { return cached }
+
+    let src = dnsJsSource()
+    var factory = node_bridge.JS_UNDEF
+    match node_bridge.evalScriptUrl(vm, &src, "node:dns") {
+        Ok(f) { factory = f }
+        Err(e) { return node_bridge.throwErr(vm, &e) }
+    }
+    let rmF = node_bridge.pushTempRoot(vm, factory)
+    let fnLookup = vm.makeHostNativeFn(node_env.NHF_DNS_LOOKUP)
+    let rmL = node_bridge.pushTempRoot(vm, fnLookup)
+    let fnResolve = vm.makeHostNativeFn(node_env.NHF_DNS_RESOLVE)
+    let rmR = node_bridge.pushTempRoot(vm, fnResolve)
+    let args: []node_bridge.JsVal = [node_bridge.tempRootAt(vm, rmL), node_bridge.tempRootAt(vm, rmR)]
+    match node_bridge.callVal(vm, node_bridge.tempRootAt(vm, rmF), node_bridge.JS_UNDEF, &args) {
+        Ok(modV) {
+            let rmM = node_bridge.pushTempRoot(vm, modV)
+            let out = node_bridge.tempRootAt(vm, rmM)
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) > 0 { slot[0].dnsModVal = out }
+            })
+            node_bridge.popTempRootsTo(vm, rmF)
+            return out
+        }
+        Err(e) {
+            node_bridge.popTempRootsTo(vm, rmF)
+            return node_bridge.throwErr(vm, &e)
+        }
+    }
+}
+
+pub fn ensureDnsPromisesModule(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    let dnsMod = ensureDnsModule(vm)
+    if !node_bridge.isObj(dnsMod) { return node_bridge.JS_UNDEF }
+    let sym = node_bridge.internProp(vm, "promises")
+    return node_bridge.getProp(vm, node_bridge.asIdx(dnsMod), sym)
+}

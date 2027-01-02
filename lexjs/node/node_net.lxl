@@ -1,0 +1,1222 @@
+// node_net: Node.js `node:net` backed directly by non-blocking Linux sockets
+// wired into `node_loop.lxl`'s `epoll` reactor (EPOLL_KIND_TCP_LISTEN / TCP_CONN).
+// Supports IPv4, IPv6, Unix domain sockets, zero-copy RawByteView writes,
+// EPOLLOUT write-queue draining, backpressure, half-close (SHUT_WR), and full Duplex API.
+
+import "strings"
+import "fs"
+import "ffi"
+import "./node_bridge"
+import "./node_env"
+import "./node_buffer"
+import "./node_events"
+import "./node_stream"
+import "./node_dns"
+
+extern "c" fn cNetSocket(domain: i32, ty: i32, proto: i32): i32 as "socket"
+extern "c" fn cNetBind(fd: i32, sa: ptr, n: i32): i32 as "bind"
+extern "c" fn cNetListen(fd: i32, backlog: i32): i32 as "listen"
+extern "c" fn cNetConnect(fd: i32, sa: ptr, n: i32): i32 as "connect"
+extern "c" fn cNetWritePtr(fd: i32, buf: ptr, n: int): int as "write"
+extern "c" fn cNetSetsockopt(fd: i32, level: i32, name: i32, v: mut &int, n: i32): i32 as "setsockopt"
+extern "c" fn cNetGetsockname(fd: i32, sa: ptr, n: mut &int): i32 as "getsockname"
+extern "c" fn cNetGetpeername(fd: i32, sa: ptr, n: mut &int): i32 as "getpeername"
+extern "c" fn cNetShutdown(fd: i32, how: i32): i32 as "shutdown"
+extern "c" fn cNetClose(fd: i32): i32 as "close"
+extern "c" fn cNetErrno(): int as "lxl_errno"
+
+fn netAddrToPtr(a: int): ptr {
+    var box = ffi.alloc(8)
+    for i in 0..8 { box.set(i, byte((a >> (i * 8)) & 0xFF)) }
+    return box.getPtr(0)
+}
+
+const NET_AF_UNIX: i32 = 1
+const NET_AF_INET: i32 = 2
+const NET_AF_INET6: i32 = 10
+const NET_SOCK_STREAM: i32 = 1
+const NET_SOCK_NONBLOCK: i32 = 0x800
+const NET_SOCK_CLOEXEC: i32 = 0x80000
+const NET_SOL_SOCKET: i32 = 1
+const NET_SO_REUSEADDR: i32 = 2
+const NET_SO_KEEPALIVE: i32 = 9
+const NET_IPPROTO_TCP: i32 = 6
+const NET_TCP_NODELAY: i32 = 1
+const NET_TCP_KEEPIDLE: i32 = 4
+const NET_SHUT_WR: i32 = 1
+const NET_EAGAIN: int = 11
+const NET_EINTR: int = 4
+const NET_EINPROGRESS: int = 115
+
+fn errnoName(e: int): str {
+    if e == 2 { return "ENOENT" }
+    if e == 11 { return "EAGAIN" }
+    if e == 13 { return "EACCES" }
+    if e == 22 { return "EINVAL" }
+    if e == 32 { return "EPIPE" }
+    if e == 98 { return "EADDRINUSE" }
+    if e == 99 { return "EADDRNOTAVAIL" }
+    if e == 103 { return "ECONNABORTED" }
+    if e == 104 { return "ECONNRESET" }
+    if e == 107 { return "ENOTCONN" }
+    if e == 110 { return "ETIMEDOUT" }
+    if e == 111 { return "ECONNREFUSED" }
+    if e == 113 { return "EHOSTUNREACH" }
+    return "ERR_" + intToStr(e)
+}
+
+fn throwNetErrno(vm: mut &node_bridge.Vm, syscall: &str, errnoVal: int): node_bridge.JsVal {
+    let code = errnoName(errnoVal)
+    let msg = syscall + " " + code
+    let errV = node_bridge.makeError(vm, "Error", &msg)
+    let rmE = node_bridge.pushTempRoot(vm, errV)
+    let live = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmE))
+    node_bridge.setPropNamed(vm, live, "code", node_bridge.newStr(vm, &code))
+    node_bridge.setPropNamed(vm, live, "errno", node_bridge.valInt(i32(-errnoVal)))
+    node_bridge.setPropNamed(vm, live, "syscall", node_bridge.newStr(vm, syscall))
+    let out = node_bridge.tempRootAt(vm, rmE)
+    node_bridge.popTempRootsTo(vm, rmE)
+    node_bridge.setExc(vm, out)
+    return node_bridge.JS_UNDEF
+}
+
+fn parseV4Bytes(s: &str, out: mut &[]byte, off: int): bool {
+    var part = 0
+    var start = 0
+    for i in 0..len(s) + 1 {
+        if i == len(s) || strByte(s, i) == byte('.') {
+            if part > 3 { return false }
+            let seg = strSlice(s, start, i)
+            if len(&seg) == 0 || len(&seg) > 3 { return false }
+            var v = 0
+            for k in 0..len(&seg) {
+                let c = strByte(&seg, k)
+                if c < byte('0') || c > byte('9') { return false }
+                v = v * 10 + int(c - byte('0'))
+            }
+            if v > 255 { return false }
+            out[off + part] = byte(v)
+            part += 1
+            start = i + 1
+        }
+    }
+    return part == 4
+}
+
+fn hexDigitN(c: byte): int {
+    if c >= byte('0') && c <= byte('9') { return int(c - byte('0')) }
+    if c >= byte('a') && c <= byte('f') { return int(c - byte('a')) + 10 }
+    if c >= byte('A') && c <= byte('F') { return int(c - byte('A')) + 10 }
+    return -1
+}
+
+fn parseGroups6Bytes(s: &str, gs: mut &[]int, allowV4Tail: bool): bool {
+    if len(s) == 0 { return true }
+    var start = 0
+    for i in 0..len(s) + 1 {
+        if i == len(s) || strByte(s, i) == byte(':') {
+            let g = strSlice(s, start, i)
+            if i == len(s) && allowV4Tail && strings.contains(&g, ".") {
+                var b = array(4, byte(0))
+                if !parseV4Bytes(&g, mut &b, 0) { return false }
+                append(mut &gs, (int(b[0]) << 8) | int(b[1]))
+                append(mut &gs, (int(b[2]) << 8) | int(b[3]))
+                return true
+            }
+            if len(&g) == 0 || len(&g) > 4 { return false }
+            var v = 0
+            for k in 0..len(&g) {
+                let h = hexDigitN(strByte(&g, k))
+                if h < 0 { return false }
+                v = (v << 4) | h
+            }
+            append(mut &gs, v)
+            start = i + 1
+        }
+    }
+    return true
+}
+
+fn parseV6Bytes(raw: &str, out: mut &[]byte, off: int): bool {
+    var s = raw.clone()
+    let pct = strings.indexOf(&s, "%", 0)
+    if pct >= 0 { s = strSlice(&s, 0, pct) }
+    var head: []int = []
+    var tail: []int = []
+    var gap = -1
+    for i in 0..len(&s) - 1 {
+        if strByte(&s, i) == byte(':') && strByte(&s, i + 1) == byte(':') {
+            gap = i
+            break
+        }
+    }
+    if gap < 0 {
+        if !parseGroups6Bytes(&s, mut &head, true) || len(head) != 8 { return false }
+    } else {
+        let left = strSlice(&s, 0, gap)
+        let right = strSlice(&s, gap + 2, len(&s))
+        if !parseGroups6Bytes(&left, mut &head, false) || !parseGroups6Bytes(&right, mut &tail, true) { return false }
+        if len(head) + len(tail) > 7 { return false }
+    }
+    for i in 0..16 { out[off + i] = byte(0) }
+    for i in 0..len(head) {
+        out[off + 2 * i] = byte((head[i] >> 8) & 0xFF)
+        out[off + 2 * i + 1] = byte(head[i] & 0xFF)
+    }
+    let at = 8 - len(tail)
+    for i in 0..len(tail) {
+        out[off + 2 * (at + i)] = byte((tail[i] >> 8) & 0xFF)
+        out[off + 2 * (at + i) + 1] = byte(tail[i] & 0xFF)
+    }
+    return true
+}
+
+pub fn buildSockAddrIp(host: &str, port: int, outSa: mut &[]byte, outFam: mut &i32, outLen: mut &i32): bool {
+    let p = port & 0xFFFF
+    if node_dns.isIpv6Str(host) {
+        outSa = array(28, byte(0))
+        outSa[0] = byte(NET_AF_INET6)
+        outSa[2] = byte((p >> 8) & 0xFF)
+        outSa[3] = byte(p & 0xFF)
+        if !parseV6Bytes(host, mut &outSa, 8) { return false }
+        outFam = NET_AF_INET6
+        outLen = i32(28)
+        return true
+    }
+    outSa = array(16, byte(0))
+    outSa[0] = byte(NET_AF_INET)
+    outSa[2] = byte((p >> 8) & 0xFF)
+    outSa[3] = byte(p & 0xFF)
+    if len(host) == 0 || host == "0.0.0.0" {
+        outFam = NET_AF_INET
+        outLen = i32(16)
+        return true
+    }
+    if host == "localhost" {
+        outSa[4] = byte(127)
+        outSa[7] = byte(1)
+        outFam = NET_AF_INET
+        outLen = i32(16)
+        return true
+    }
+    if !parseV4Bytes(host, mut &outSa, 4) { return false }
+    outFam = NET_AF_INET
+    outLen = i32(16)
+    return true
+}
+
+fn buildSockAddrUnix(path: &str, outSa: mut &[]byte, outLen: mut &i32): bool {
+    let n = len(path)
+    if n == 0 || n >= 108 { return false }
+    outSa = array(110, byte(0))
+    outSa[0] = byte(NET_AF_UNIX)
+    for i in 0..n {
+        outSa[2 + i] = strByte(path, i)
+    }
+    outLen = i32(2 + n + 1)
+    return true
+}
+
+fn makeAddrObj(vm: mut &node_bridge.Vm, fd: int, peer: bool, isUnix: bool): node_bridge.JsVal {
+    if isUnix {
+        var saBox = ffi.alloc(110)
+        var slen = 110
+        let r = if peer { cNetGetpeername(i32(fd), saBox.ptr(), mut &slen) } else { cNetGetsockname(i32(fd), saBox.ptr(), mut &slen) }
+        if r != i32(0) || slen <= 2 { return node_bridge.newStr(vm, "") }
+        var sa = array(110, byte(0))
+        for k in 0..110 { sa[k] = saBox.get(k) }
+        var end = 2
+        let lim = if slen < 110 { slen } else { 110 }
+        while end < lim && sa[end] != byte(0) { end += 1 }
+        return node_bridge.newStr(vm, &strFromBytes(&sa[2..end]))
+    }
+    var saBox = ffi.alloc(32)
+    var slen = 32
+    let r = if peer { cNetGetpeername(i32(fd), saBox.ptr(), mut &slen) } else { cNetGetsockname(i32(fd), saBox.ptr(), mut &slen) }
+    if r != i32(0) { return node_bridge.JS_NULL }
+    var sa = array(32, byte(0))
+    for k in 0..32 { sa[k] = saBox.get(k) }
+    let fam = int(sa[0]) | (int(sa[1]) << 8)
+    let port = (int(sa[2]) << 8) | int(sa[3])
+    let addrStr = if fam == int(NET_AF_INET6) { node_dns.formatIpv6Bytes(&sa, 8) } else { node_dns.formatIpv4Bytes(&sa, 4) }
+    let famStr = if fam == int(NET_AF_INET6) { "IPv6" } else { "IPv4" }
+    let objOff = node_bridge.newPlainObj(vm)
+    let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(objOff))
+    let live = node_bridge.asIdx(node_bridge.tempRootAt(vm, rm))
+    node_bridge.setPropNamed(vm, live, "address", node_bridge.newStr(vm, &addrStr))
+    node_bridge.setPropNamed(vm, live, "family", node_bridge.newStr(vm, famStr))
+    node_bridge.setPropNamed(vm, live, "port", node_bridge.valInt(i32(port)))
+    let out = node_bridge.tempRootAt(vm, rm)
+    node_bridge.popTempRootsTo(vm, rm)
+    return out
+}
+
+fn appendWriteQueue(env: mut &node_env.NodeEnv, idx: int, srcAddr: int, n: int) {
+    if n <= 0 { return }
+    let oldOff = env.tcpConns[idx].writeOff
+    let oldLen = env.tcpConns[idx].writeLen
+    let oldRem = oldLen - oldOff
+    let curCap = len(&env.tcpConns[idx].writeBuf)
+    if oldRem <= 0 {
+        env.tcpConns[idx].writeOff = 0
+        env.tcpConns[idx].writeLen = 0
+        if curCap < n {
+            let newCap = if n < 16384 { 16384 } else { n }
+            env.tcpConns[idx].writeBuf = array(newCap, byte(0))
+        }
+        node_bridge.memcpyAddr(node_bridge.bytesAddr(&env.tcpConns[idx].writeBuf), srcAddr, n)
+        env.tcpConns[idx].writeLen = n
+        return
+    }
+    if oldLen + n <= curCap {
+        node_bridge.memcpyAddr(node_bridge.bytesAddr(&env.tcpConns[idx].writeBuf) + oldLen, srcAddr, n)
+        env.tcpConns[idx].writeLen = oldLen + n
+        return
+    }
+    if oldRem + n <= curCap && oldOff >= oldRem {
+        let base = node_bridge.bytesAddr(&env.tcpConns[idx].writeBuf)
+        node_bridge.memmoveAddr(base, base + oldOff, oldRem)
+        node_bridge.memcpyAddr(base + oldRem, srcAddr, n)
+        env.tcpConns[idx].writeOff = 0
+        env.tcpConns[idx].writeLen = oldRem + n
+        return
+    }
+    let need = oldRem + n
+    var newCap = if curCap < 16384 { 16384 } else { curCap * 2 }
+    while newCap < need { newCap = newCap * 2 }
+    var nb = array(newCap, byte(0))
+    let dst = node_bridge.bytesAddr(&nb)
+    node_bridge.memcpyAddr(dst, node_bridge.bytesAddr(&env.tcpConns[idx].writeBuf) + oldOff, oldRem)
+    node_bridge.memcpyAddr(dst + oldRem, srcAddr, n)
+    env.tcpConns[idx].writeBuf = nb
+    env.tcpConns[idx].writeOff = 0
+    env.tcpConns[idx].writeLen = need
+}
+
+fn freeTcpConnSlot(env: mut &node_env.NodeEnv, idx: int) {
+    if idx < 0 || idx >= len(env.tcpConns) { return }
+    if !env.tcpConns[idx].alive { return }
+    if env.tcpConns[idx].fd >= 0 {
+        let fd = env.tcpConns[idx].fd
+        env.epollDel(fd)
+        let _c = cNetClose(i32(fd))
+        env.tcpConns[idx].fd = -1
+    }
+    if env.tcpConns[idx].onConnectHandle >= 0 { let h = env.tcpConns[idx].onConnectHandle; env.freeHandle(h); env.tcpConns[idx].onConnectHandle = -1 }
+    if env.tcpConns[idx].onDataHandle >= 0 { let h = env.tcpConns[idx].onDataHandle; env.freeHandle(h); env.tcpConns[idx].onDataHandle = -1 }
+    if env.tcpConns[idx].onEndHandle >= 0 { let h = env.tcpConns[idx].onEndHandle; env.freeHandle(h); env.tcpConns[idx].onEndHandle = -1 }
+    if env.tcpConns[idx].onDrainHandle >= 0 { let h = env.tcpConns[idx].onDrainHandle; env.freeHandle(h); env.tcpConns[idx].onDrainHandle = -1 }
+    if env.tcpConns[idx].onErrorHandle >= 0 { let h = env.tcpConns[idx].onErrorHandle; env.freeHandle(h); env.tcpConns[idx].onErrorHandle = -1 }
+    if env.tcpConns[idx].onCloseHandle >= 0 { let h = env.tcpConns[idx].onCloseHandle; env.freeHandle(h); env.tcpConns[idx].onCloseHandle = -1 }
+    env.tcpConns[idx].writeBuf = []
+    env.tcpConns[idx].writeOff = 0
+    env.tcpConns[idx].writeLen = 0
+    if env.tcpConns[idx].hasRef {
+        env.tcpConns[idx].hasRef = false
+        if env.refIoHandles > 0 { env.refIoHandles -= 1 }
+    }
+    if env.activeIoHandles > 0 { env.activeIoHandles -= 1 }
+    env.tcpConns[idx].isClosed = true
+    env.tcpConns[idx].alive = false
+}
+
+fn freeTcpListenerSlot(env: mut &node_env.NodeEnv, idx: int) {
+    if idx < 0 || idx >= len(env.tcpListeners) { return }
+    if !env.tcpListeners[idx].alive { return }
+    if env.tcpListeners[idx].fd >= 0 {
+        let fd = env.tcpListeners[idx].fd
+        env.epollDel(fd)
+        let _c = cNetClose(i32(fd))
+        env.tcpListeners[idx].fd = -1
+    }
+    if env.tcpListeners[idx].isUnix && len(&env.tcpListeners[idx].unixPath) > 0 {
+        let _u = fs.remove(&env.tcpListeners[idx].unixPath)
+        env.tcpListeners[idx].unixPath = ""
+    }
+    if env.tcpListeners[idx].onAcceptHandle >= 0 { let h = env.tcpListeners[idx].onAcceptHandle; env.freeHandle(h); env.tcpListeners[idx].onAcceptHandle = -1 }
+    if env.tcpListeners[idx].onErrorHandle >= 0 { let h = env.tcpListeners[idx].onErrorHandle; env.freeHandle(h); env.tcpListeners[idx].onErrorHandle = -1 }
+    if env.tcpListeners[idx].onCloseHandle >= 0 { let h = env.tcpListeners[idx].onCloseHandle; env.freeHandle(h); env.tcpListeners[idx].onCloseHandle = -1 }
+    if env.tcpListeners[idx].hasRef {
+        env.tcpListeners[idx].hasRef = false
+        if env.refIoHandles > 0 { env.refIoHandles -= 1 }
+    }
+    if env.activeIoHandles > 0 { env.activeIoHandles -= 1 }
+    env.tcpListeners[idx].alive = false
+}
+
+fn allocTcpConnSlot(env: mut &node_env.NodeEnv, fd: int, isUnix: bool, connecting: bool): int {
+    var idx = -1
+    for i in 0..len(env.tcpConns) {
+        if !env.tcpConns[i].alive {
+            idx = i
+            break
+        }
+    }
+    let mask = if connecting { node_env.EPOLL_IN | node_env.EPOLL_OUT | node_env.EPOLL_ERR | node_env.EPOLL_HUP } else { node_env.EPOLL_IN | node_env.EPOLL_RDHUP }
+    let ent = node_env.TcpConnEntry{
+        alive: true, hasRef: true, isClosed: false, isUnix: isUnix,
+        connecting: connecting, paused: false, readClosed: false,
+        shutdownPending: false, writeShutdownSent: false,
+        epollMask: mask, fd: fd,
+        writeBuf: [], writeOff: 0, writeLen: 0,
+        bytesRead: 0, bytesWritten: 0,
+        onConnectHandle: -1, onDataHandle: -1, onEndHandle: -1,
+        onDrainHandle: -1, onErrorHandle: -1, onCloseHandle: -1
+    }
+    if idx < 0 {
+        idx = len(env.tcpConns)
+        append(mut &env.tcpConns, ent)
+    } else {
+        env.tcpConns[idx] = ent
+    }
+    env.activeIoHandles += 1
+    env.refIoHandles += 1
+    return idx
+}
+
+pub fn dispatchNet(vm: mut &node_bridge.Vm, hostId: int, thisVal: node_bridge.JsVal, args: &[node_bridge.JsVal]): node_bridge.JsVal {
+    let _tv = thisVal
+
+    if hostId == node_env.NHF_NET_IS_IP {
+        if len(args) < 1 || !node_bridge.isStr(args[0]) { return node_bridge.valInt(i32(0)) }
+        let s = node_bridge.valToStr(vm, args[0])
+        return node_bridge.valInt(i32(node_dns.ipFamilyOf(&s)))
+    }
+
+    // NHF_NET_LISTEN(isUnix, hostOrPath, port, backlog) -> slotIdx
+    if hostId == node_env.NHF_NET_LISTEN {
+        let isUnix = len(args) >= 1 && node_bridge.isBool(args[0]) && node_bridge.asBool(args[0])
+        let hostOrPath = if len(args) >= 2 && node_bridge.isStr(args[1]) { node_bridge.valToStr(vm, args[1]) } else { "" }
+        let port = if len(args) >= 3 && node_bridge.isNumber(args[2]) { int(node_bridge.toI32(vm, args[2])) } else { 0 }
+        let backlog = if len(args) >= 4 && node_bridge.isNumber(args[3]) { int(node_bridge.toI32(vm, args[3])) } else { 511 }
+
+        var fd: i32 = i32(-1)
+        var sa: []byte = []
+        var saLen: i32 = i32(0)
+        var unixPath = ""
+        if isUnix {
+            if !buildSockAddrUnix(&hostOrPath, mut &sa, mut &saLen) {
+                return throwNetErrno(vm, "listen", 22)
+            }
+            fd = cNetSocket(NET_AF_UNIX, NET_SOCK_STREAM | NET_SOCK_NONBLOCK | NET_SOCK_CLOEXEC, i32(0))
+            if fd < i32(0) { return throwNetErrno(vm, "socket", cNetErrno()) }
+            unixPath = hostOrPath.clone()
+        } else {
+            var resolveHost = hostOrPath.clone()
+            if len(&resolveHost) > 0 && node_dns.ipFamilyOf(&resolveHost) == 0 {
+                match node_dns.lookupHostNative(&resolveHost, 0) {
+                    Ok(recs) { resolveHost = recs[0].addr.clone() }
+                    Err(_) {
+                        let _c = cNetClose(fd)
+                        return throwNetErrno(vm, "listen", 99)
+                    }
+                }
+            }
+            var fam: i32 = NET_AF_INET
+            if !buildSockAddrIp(&resolveHost, port, mut &sa, mut &fam, mut &saLen) {
+                return throwNetErrno(vm, "listen", 22)
+            }
+            fd = cNetSocket(fam, NET_SOCK_STREAM | NET_SOCK_NONBLOCK | NET_SOCK_CLOEXEC, i32(0))
+            if fd < i32(0) { return throwNetErrno(vm, "socket", cNetErrno()) }
+            var one = 1
+            let _so = cNetSetsockopt(fd, NET_SOL_SOCKET, NET_SO_REUSEADDR, mut &one, i32(4))
+        }
+        if cNetBind(fd, netAddrToPtr(node_bridge.bytesAddr(&sa)), saLen) != i32(0) {
+            let e = cNetErrno()
+            let _c = cNetClose(fd)
+            return throwNetErrno(vm, "listen", e)
+        }
+        if cNetListen(fd, i32(if backlog > 0 { backlog } else { 511 })) != i32(0) {
+            let e = cNetErrno()
+            let _c = cNetClose(fd)
+            if isUnix && len(&unixPath) > 0 { let _u = fs.remove(&unixPath) }
+            return throwNetErrno(vm, "listen", e)
+        }
+        var slotIdx = -1
+        var addedOk = false
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            for i in 0..len(slot[0].tcpListeners) {
+                if !slot[0].tcpListeners[i].alive { slotIdx = i; break }
+            }
+            let ent = node_env.TcpListenerEntry{
+                alive: true, hasRef: true, isUnix: isUnix, fd: int(fd), unixPath: unixPath.clone(),
+                onAcceptHandle: -1, onErrorHandle: -1, onCloseHandle: -1
+            }
+            if slotIdx < 0 {
+                slotIdx = len(slot[0].tcpListeners)
+                append(mut &slot[0].tcpListeners, ent)
+            } else {
+                slot[0].tcpListeners[slotIdx] = ent
+            }
+            if slot[0].epollAdd(int(fd), node_env.EPOLL_IN, node_env.EPOLL_KIND_TCP_LISTEN, slotIdx) {
+                slot[0].activeIoHandles += 1
+                slot[0].refIoHandles += 1
+                addedOk = true
+            } else {
+                slot[0].tcpListeners[slotIdx].alive = false
+                slot[0].tcpListeners[slotIdx].fd = -1
+            }
+        })
+        if !addedOk {
+            let _c = cNetClose(fd)
+            if isUnix && len(&unixPath) > 0 { let _u = fs.remove(&unixPath) }
+            return throwNetErrno(vm, "epoll", 22)
+        }
+        return node_bridge.valInt(i32(slotIdx))
+    }
+
+    // NHF_NET_LISTEN_BIND_CB(slotIdx, onAccept, onError, onClose)
+    if hostId == node_env.NHF_NET_LISTEN_BIND_CB {
+        if len(args) < 4 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].tcpListeners) || !slot[0].tcpListeners[idx].alive { return }
+            if slot[0].tcpListeners[idx].onAcceptHandle >= 0 { let h = slot[0].tcpListeners[idx].onAcceptHandle; slot[0].freeHandle(h) }
+            if slot[0].tcpListeners[idx].onErrorHandle >= 0 { let h = slot[0].tcpListeners[idx].onErrorHandle; slot[0].freeHandle(h) }
+            if slot[0].tcpListeners[idx].onCloseHandle >= 0 { let h = slot[0].tcpListeners[idx].onCloseHandle; slot[0].freeHandle(h) }
+            slot[0].tcpListeners[idx].onAcceptHandle = if node_bridge.isCallable(vm, args[1]) { slot[0].allocHandle(args[1]) } else { -1 }
+            slot[0].tcpListeners[idx].onErrorHandle = if node_bridge.isCallable(vm, args[2]) { slot[0].allocHandle(args[2]) } else { -1 }
+            slot[0].tcpListeners[idx].onCloseHandle = if node_bridge.isCallable(vm, args[3]) { slot[0].allocHandle(args[3]) } else { -1 }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_NET_LISTEN_ADDR {
+        if len(args) < 1 { return node_bridge.JS_NULL }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        var fd = -1
+        var isUnix = false
+        var upath = ""
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) > 0 && idx >= 0 && idx < len(slot[0].tcpListeners) && slot[0].tcpListeners[idx].alive {
+                fd = slot[0].tcpListeners[idx].fd
+                isUnix = slot[0].tcpListeners[idx].isUnix
+                upath = slot[0].tcpListeners[idx].unixPath.clone()
+            }
+        })
+        if fd < 0 { return node_bridge.JS_NULL }
+        if isUnix { return node_bridge.newStr(vm, &upath) }
+        return makeAddrObj(vm, fd, false, false)
+    }
+
+    if hostId == node_env.NHF_NET_LISTEN_CLOSE {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) > 0 { freeTcpListenerSlot(mut &slot[0], idx) }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_NET_LISTEN_REF || hostId == node_env.NHF_NET_LISTEN_UNREF {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        let wantRef = hostId == node_env.NHF_NET_LISTEN_REF
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].tcpListeners) || !slot[0].tcpListeners[idx].alive { return }
+            if wantRef && !slot[0].tcpListeners[idx].hasRef {
+                slot[0].tcpListeners[idx].hasRef = true
+                slot[0].refIoHandles += 1
+            } else if !wantRef && slot[0].tcpListeners[idx].hasRef {
+                slot[0].tcpListeners[idx].hasRef = false
+                if slot[0].refIoHandles > 0 { slot[0].refIoHandles -= 1 }
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    // NHF_NET_CONNECT(isUnix, hostOrPath, port) -> { slot, pending }
+    if hostId == node_env.NHF_NET_CONNECT {
+        let isUnix = len(args) >= 1 && node_bridge.isBool(args[0]) && node_bridge.asBool(args[0])
+        let hostOrPath = if len(args) >= 2 && node_bridge.isStr(args[1]) { node_bridge.valToStr(vm, args[1]) } else { "127.0.0.1" }
+        let port = if len(args) >= 3 && node_bridge.isNumber(args[2]) { int(node_bridge.toI32(vm, args[2])) } else { 0 }
+
+        var sa: []byte = []
+        var saLen: i32 = i32(0)
+        var fd: i32 = i32(-1)
+        if isUnix {
+            if !buildSockAddrUnix(&hostOrPath, mut &sa, mut &saLen) {
+                return throwNetErrno(vm, "connect", 22)
+            }
+            fd = cNetSocket(NET_AF_UNIX, NET_SOCK_STREAM | NET_SOCK_NONBLOCK | NET_SOCK_CLOEXEC, i32(0))
+            if fd < i32(0) { return throwNetErrno(vm, "socket", cNetErrno()) }
+        } else {
+            var resolveHost = if len(&hostOrPath) == 0 { "127.0.0.1" } else { hostOrPath.clone() }
+            if node_dns.ipFamilyOf(&resolveHost) == 0 {
+                match node_dns.lookupHostNative(&resolveHost, 0) {
+                    Ok(recs) { resolveHost = recs[0].addr.clone() }
+                    Err(code) {
+                        let msg = "getaddrinfo " + code + " " + resolveHost
+                        let errV = node_bridge.makeError(vm, "Error", &msg)
+                        let rmE = node_bridge.pushTempRoot(vm, errV)
+                        node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmE)), "code", node_bridge.newStr(vm, &code))
+                        let out = node_bridge.tempRootAt(vm, rmE)
+                        node_bridge.popTempRootsTo(vm, rmE)
+                        node_bridge.setExc(vm, out)
+                        return node_bridge.JS_UNDEF
+                    }
+                }
+            }
+            var fam: i32 = NET_AF_INET
+            if !buildSockAddrIp(&resolveHost, port, mut &sa, mut &fam, mut &saLen) {
+                return throwNetErrno(vm, "connect", 22)
+            }
+            fd = cNetSocket(fam, NET_SOCK_STREAM | NET_SOCK_NONBLOCK | NET_SOCK_CLOEXEC, i32(0))
+            if fd < i32(0) { return throwNetErrno(vm, "socket", cNetErrno()) }
+        }
+        var pending = false
+        let rc = cNetConnect(fd, netAddrToPtr(node_bridge.bytesAddr(&sa)), saLen)
+        if rc != i32(0) {
+            let e = cNetErrno()
+            if e == NET_EINPROGRESS || e == NET_EAGAIN {
+                pending = true
+            } else {
+                let _c = cNetClose(fd)
+                return throwNetErrno(vm, "connect", e)
+            }
+        }
+        var slotIdx = -1
+        var addedOk = false
+        let mask = if pending { node_env.EPOLL_IN | node_env.EPOLL_OUT | node_env.EPOLL_ERR | node_env.EPOLL_HUP } else { node_env.EPOLL_IN | node_env.EPOLL_RDHUP }
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            slotIdx = allocTcpConnSlot(mut &slot[0], int(fd), isUnix, pending)
+            if slot[0].epollAdd(int(fd), mask, node_env.EPOLL_KIND_TCP_CONN, slotIdx) {
+                addedOk = true
+            } else {
+                slot[0].tcpConns[slotIdx].fd = -1
+                freeTcpConnSlot(mut &slot[0], slotIdx)
+            }
+        })
+        if !addedOk {
+            let _c = cNetClose(fd)
+            return throwNetErrno(vm, "epoll", 22)
+        }
+        let objOff = node_bridge.newPlainObj(vm)
+        let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(objOff))
+        let live = node_bridge.asIdx(node_bridge.tempRootAt(vm, rm))
+        node_bridge.setPropNamed(vm, live, "slot", node_bridge.valInt(i32(slotIdx)))
+        node_bridge.setPropNamed(vm, live, "pending", node_bridge.valBool(pending))
+        let out = node_bridge.tempRootAt(vm, rm)
+        node_bridge.popTempRootsTo(vm, rm)
+        return out
+    }
+
+    // NHF_NET_BIND_CB(slotIdx, onConnect, onData, onEnd, onDrain, onError, onClose)
+    if hostId == node_env.NHF_NET_BIND_CB {
+        if len(args) < 7 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].tcpConns) || !slot[0].tcpConns[idx].alive { return }
+            if slot[0].tcpConns[idx].onConnectHandle >= 0 { let h = slot[0].tcpConns[idx].onConnectHandle; slot[0].freeHandle(h) }
+            if slot[0].tcpConns[idx].onDataHandle >= 0 { let h = slot[0].tcpConns[idx].onDataHandle; slot[0].freeHandle(h) }
+            if slot[0].tcpConns[idx].onEndHandle >= 0 { let h = slot[0].tcpConns[idx].onEndHandle; slot[0].freeHandle(h) }
+            if slot[0].tcpConns[idx].onDrainHandle >= 0 { let h = slot[0].tcpConns[idx].onDrainHandle; slot[0].freeHandle(h) }
+            if slot[0].tcpConns[idx].onErrorHandle >= 0 { let h = slot[0].tcpConns[idx].onErrorHandle; slot[0].freeHandle(h) }
+            if slot[0].tcpConns[idx].onCloseHandle >= 0 { let h = slot[0].tcpConns[idx].onCloseHandle; slot[0].freeHandle(h) }
+            slot[0].tcpConns[idx].onConnectHandle = if node_bridge.isCallable(vm, args[1]) { slot[0].allocHandle(args[1]) } else { -1 }
+            slot[0].tcpConns[idx].onDataHandle = if node_bridge.isCallable(vm, args[2]) { slot[0].allocHandle(args[2]) } else { -1 }
+            slot[0].tcpConns[idx].onEndHandle = if node_bridge.isCallable(vm, args[3]) { slot[0].allocHandle(args[3]) } else { -1 }
+            slot[0].tcpConns[idx].onDrainHandle = if node_bridge.isCallable(vm, args[4]) { slot[0].allocHandle(args[4]) } else { -1 }
+            slot[0].tcpConns[idx].onErrorHandle = if node_bridge.isCallable(vm, args[5]) { slot[0].allocHandle(args[5]) } else { -1 }
+            slot[0].tcpConns[idx].onCloseHandle = if node_bridge.isCallable(vm, args[6]) { slot[0].allocHandle(args[6]) } else { -1 }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    // NHF_NET_WRITE(slotIdx, bufOrStr) -> 1 (flushed immediately) | 0 (queued/backpressure) | -errno
+    if hostId == node_env.NHF_NET_WRITE {
+        if len(args) < 2 { return node_bridge.valInt(i32(1)) }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        var rawAddr = 0
+        var rawLen = 0
+        var tmpBytes: []byte = []
+        match node_bridge.rawByteView(vm, args[1]) {
+            Some(rv) {
+                rawAddr = rv.viewAddr()
+                rawLen = rv.byteLength
+            }
+            None {
+                let s = node_bridge.valToStr(vm, args[1])
+                tmpBytes = strToBytes(&s)
+                rawLen = len(&tmpBytes)
+                if rawLen > 0 { rawAddr = node_bridge.bytesAddr(&tmpBytes) }
+            }
+        }
+        if rawLen <= 0 { return node_bridge.valInt(i32(1)) }
+        var resultCode = 1
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].tcpConns) || !slot[0].tcpConns[idx].alive || slot[0].tcpConns[idx].isClosed || slot[0].tcpConns[idx].fd < 0 {
+                resultCode = -32
+                return
+            }
+            let fd = slot[0].tcpConns[idx].fd
+            if slot[0].tcpConns[idx].connecting || slot[0].tcpConns[idx].writeOff < slot[0].tcpConns[idx].writeLen {
+                appendWriteQueue(mut &slot[0], idx, rawAddr, rawLen)
+                slot[0].tcpConns[idx].bytesWritten += rawLen
+                let want = slot[0].tcpConns[idx].epollMask | node_env.EPOLL_OUT
+                if want != slot[0].tcpConns[idx].epollMask {
+                    slot[0].tcpConns[idx].epollMask = want
+                    let _m = slot[0].epollMod(fd, want)
+                }
+                resultCode = 0
+                return
+            }
+            var off = 0
+            while off < rawLen {
+                let w = cNetWritePtr(i32(fd), netAddrToPtr(rawAddr + off), rawLen - off)
+                if w > 0 {
+                    off += w
+                    slot[0].tcpConns[idx].bytesWritten += w
+                } else {
+                    let e = cNetErrno()
+                    if e == NET_EINTR { continue }
+                    if e == NET_EAGAIN {
+                        appendWriteQueue(mut &slot[0], idx, rawAddr + off, rawLen - off)
+                        slot[0].tcpConns[idx].bytesWritten += (rawLen - off)
+                        let want = slot[0].tcpConns[idx].epollMask | node_env.EPOLL_OUT
+                        slot[0].tcpConns[idx].epollMask = want
+                        let _m = slot[0].epollMod(fd, want)
+                        resultCode = 0
+                        return
+                    }
+                    resultCode = -e
+                    return
+                }
+            }
+            resultCode = 1
+        })
+        return node_bridge.valInt(i32(resultCode))
+    }
+
+    if hostId == node_env.NHF_NET_SHUTDOWN_WR {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].tcpConns) || !slot[0].tcpConns[idx].alive || slot[0].tcpConns[idx].isClosed { return }
+            if slot[0].tcpConns[idx].writeOff < slot[0].tcpConns[idx].writeLen || slot[0].tcpConns[idx].connecting {
+                slot[0].tcpConns[idx].shutdownPending = true
+                let want = slot[0].tcpConns[idx].epollMask | node_env.EPOLL_OUT
+                slot[0].tcpConns[idx].epollMask = want
+                let _m = slot[0].epollMod(slot[0].tcpConns[idx].fd, want)
+            } else if !slot[0].tcpConns[idx].writeShutdownSent && slot[0].tcpConns[idx].fd >= 0 {
+                let _s = cNetShutdown(i32(slot[0].tcpConns[idx].fd), NET_SHUT_WR)
+                slot[0].tcpConns[idx].writeShutdownSent = true
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_NET_CLOSE {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) > 0 { freeTcpConnSlot(mut &slot[0], idx) }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_NET_ADDR {
+        if len(args) < 2 { return node_bridge.JS_NULL }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        let peer = node_bridge.isBool(args[1]) && node_bridge.asBool(args[1])
+        var fd = -1
+        var isUnix = false
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) > 0 && idx >= 0 && idx < len(slot[0].tcpConns) && slot[0].tcpConns[idx].alive {
+                fd = slot[0].tcpConns[idx].fd
+                isUnix = slot[0].tcpConns[idx].isUnix
+            }
+        })
+        if fd < 0 { return node_bridge.JS_NULL }
+        return makeAddrObj(vm, fd, peer, isUnix)
+    }
+
+    if hostId == node_env.NHF_NET_SET_NODELAY {
+        if len(args) < 2 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        var on = if node_bridge.isBool(args[1]) && !node_bridge.asBool(args[1]) { 0 } else { 1 }
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) > 0 && idx >= 0 && idx < len(slot[0].tcpConns) && slot[0].tcpConns[idx].alive && !slot[0].tcpConns[idx].isUnix && slot[0].tcpConns[idx].fd >= 0 {
+                let _r = cNetSetsockopt(i32(slot[0].tcpConns[idx].fd), NET_IPPROTO_TCP, NET_TCP_NODELAY, mut &on, i32(4))
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_NET_SET_KEEPALIVE {
+        if len(args) < 2 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        var on = if node_bridge.isBool(args[1]) && node_bridge.asBool(args[1]) { 1 } else { 0 }
+        let delayMs = if len(args) >= 3 && node_bridge.isNumber(args[2]) { int(node_bridge.toI32(vm, args[2])) } else { 0 }
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) > 0 && idx >= 0 && idx < len(slot[0].tcpConns) && slot[0].tcpConns[idx].alive && !slot[0].tcpConns[idx].isUnix && slot[0].tcpConns[idx].fd >= 0 {
+                let fd = i32(slot[0].tcpConns[idx].fd)
+                let _r = cNetSetsockopt(fd, NET_SOL_SOCKET, NET_SO_KEEPALIVE, mut &on, i32(4))
+                if on != 0 && delayMs > 0 {
+                    var secs = (delayMs + 999) / 1000
+                    let _r2 = cNetSetsockopt(fd, NET_IPPROTO_TCP, NET_TCP_KEEPIDLE, mut &secs, i32(4))
+                }
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_NET_PAUSE || hostId == node_env.NHF_NET_RESUME {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        let pause = hostId == node_env.NHF_NET_PAUSE
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].tcpConns) || !slot[0].tcpConns[idx].alive || slot[0].tcpConns[idx].fd < 0 { return }
+            slot[0].tcpConns[idx].paused = pause
+            var want = slot[0].tcpConns[idx].epollMask
+            if pause {
+                want = want & (~(node_env.EPOLL_IN | node_env.EPOLL_RDHUP))
+            } else if !slot[0].tcpConns[idx].readClosed {
+                want = want | node_env.EPOLL_IN | node_env.EPOLL_RDHUP
+            }
+            if want != slot[0].tcpConns[idx].epollMask {
+                slot[0].tcpConns[idx].epollMask = want
+                let _m = slot[0].epollMod(slot[0].tcpConns[idx].fd, want)
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_NET_REF || hostId == node_env.NHF_NET_UNREF {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        let wantRef = hostId == node_env.NHF_NET_REF
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].tcpConns) || !slot[0].tcpConns[idx].alive { return }
+            if wantRef && !slot[0].tcpConns[idx].hasRef {
+                slot[0].tcpConns[idx].hasRef = true
+                slot[0].refIoHandles += 1
+            } else if !wantRef && slot[0].tcpConns[idx].hasRef {
+                slot[0].tcpConns[idx].hasRef = false
+                if slot[0].refIoHandles > 0 { slot[0].refIoHandles -= 1 }
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    return node_bridge.JS_UNDEF
+}
+
+fn netJsSource(): str {
+    var L: []str = [
+        "(function(EventEmitter, Duplex, Buffer, native) {",
+        "'use strict';",
+        "function isIP(input) { return typeof input === 'string' ? native.isIP(input) : 0; }",
+        "function isIPv4(input) { return isIP(input) === 4; }",
+        "function isIPv6(input) { return isIP(input) === 6; }",
+        "function errnoErr(syscall, errno) {",
+        "  var code = errno === 111 ? 'ECONNREFUSED' : errno === 104 ? 'ECONNRESET' : errno === 32 ? 'EPIPE' : errno === 98 ? 'EADDRINUSE' : ('ERR_' + errno);",
+        "  var e = new Error(syscall + ' ' + code);",
+        "  e.code = code; e.errno = -errno; e.syscall = syscall;",
+        "  return e;",
+        "}",
+        "class Socket extends Duplex {",
+        "  constructor(opts) {",
+        "    opts = opts || {};",
+        "    super({ allowHalfOpen: !!opts.allowHalfOpen, decodeStrings: true, highWaterMark: opts.highWaterMark || 65536 });",
+        "    this._slot = -1;",
+        "    this._isUnix = false;",
+        "    this._connecting = false;",
+        "    this._hadError = false;",
+        "    this._pendingConnect = false;",
+        "    this._ended = false;",
+        "    this._closed = false;",
+        "    this._refd = true;",
+        "    this._timeoutMs = 0;",
+        "    this._timer = null;",
+        "    this._encoding = null;",
+        "    this._server = null;",
+        "    this.allowHalfOpen = !!opts.allowHalfOpen;",
+        "    this.bytesRead = 0;",
+        "    this.bytesWritten = 0;",
+        "    this.remoteAddress = undefined;",
+        "    this.remotePort = undefined;",
+        "    this.remoteFamily = undefined;",
+        "    this.localAddress = undefined;",
+        "    this.localPort = undefined;",
+        "    this._encBuffer = null;",
+        "  }",
+        "  get connecting() { return this._connecting; }",
+        "  get readyState() {",
+        "    if (this._connecting) return 'opening';",
+        "    if (this.destroyed || this._closed) return 'closed';",
+        "    if (this.readable && this.writable) return 'open';",
+        "    if (this.readable) return 'readOnly';",
+        "    if (this.writable) return 'writeOnly';",
+        "    return 'closed';",
+        "  }",
+        "  _attachSlot(slot, isUnix, pending, server) {",
+        "    this._slot = slot;",
+        "    this._isUnix = !!isUnix;",
+        "    this._connecting = !!pending;",
+        "    this._server = server || null;",
+        "    var self = this;",
+        "    native.bindCb(slot,",
+        "      function() {",
+        "        self._connecting = false;",
+        "        self._refreshAddrs();",
+        "        self._resetTimer();",
+        "        self.emit('connect');",
+        "        self.emit('ready');",
+        "      },",
+        "      function(buf) {",
+        "        self.bytesRead += buf.length;",
+        "        self._resetTimer();",
+        "        if (self._encoding) {",
+        "          self.push(buf.toString(self._encoding));",
+        "        } else {",
+        "          self.push(buf);",
+        "        }",
+        "      },",
+        "      function() {",
+        "        self._ended = true;",
+        "        self.push(null);",
+        "        if (!self.allowHalfOpen && !self.writableEnded) {",
+        "          self.end();",
+        "        }",
+        "      },",
+        "      function() {",
+        "        self.emit('drain');",
+        "      },",
+        "      function(errno) {",
+        "        self._hadError = true;",
+        "        var err = errnoErr(self._connecting ? 'connect' : 'read', errno);",
+        "        self._connecting = false;",
+        "        self.destroy(err);",
+        "      },",
+        "      function(hadErr) {",
+        "        self._finishClose(hadErr);",
+        "      }",
+        "    );",
+        "    if (!pending) self._refreshAddrs();",
+        "  }",
+        "  _refreshAddrs() {",
+        "    if (this._slot < 0) return;",
+        "    var la = native.addr(this._slot, false);",
+        "    if (la && typeof la === 'object') { this.localAddress = la.address; this.localPort = la.port; }",
+        "    var ra = native.addr(this._slot, true);",
+        "    if (ra && typeof ra === 'object') { this.remoteAddress = ra.address; this.remotePort = ra.port; this.remoteFamily = ra.family; }",
+        "  }",
+        "  address() {",
+        "    if (this._slot < 0) return {};",
+        "    var a = native.addr(this._slot, false);",
+        "    return a || {};",
+        "  }",
+        "  setEncoding(enc) {",
+        "    this._encoding = enc || 'utf8';",
+        "    return super.setEncoding ? super.setEncoding(enc) : this;",
+        "  }",
+        "  connect() {",
+        "    var args = arguments;",
+        "    var opts = {};",
+        "    var cb = null;",
+        "    if (typeof args[0] === 'object' && args[0] !== null) {",
+        "      opts = args[0];",
+        "      if (typeof args[1] === 'function') cb = args[1];",
+        "    } else if (typeof args[0] === 'string' && !(Number(args[0]) > 0)) {",
+        "      opts = { path: args[0] };",
+        "      if (typeof args[1] === 'function') cb = args[1];",
+        "    } else {",
+        "      opts.port = Number(args[0]);",
+        "      if (typeof args[1] === 'string') { opts.host = args[1]; if (typeof args[2] === 'function') cb = args[2]; }",
+        "      else if (typeof args[1] === 'function') cb = args[1];",
+        "    }",
+        "    if (cb) this.once('connect', cb);",
+        "    var isUnix = !!opts.path;",
+        "    var target = isUnix ? opts.path : (opts.host || '127.0.0.1');",
+        "    var port = isUnix ? 0 : (opts.port | 0);",
+        "    this._connecting = true;",
+        "    var self = this;",
+        "    var res;",
+        "    try {",
+        "      res = native.connect(isUnix, target, port);",
+        "    } catch (err) {",
+        "      this._connecting = false;",
+        "      this._hadError = true;",
+        "      process.nextTick(function() { self.destroy(err); });",
+        "      return this;",
+        "    }",
+        "    this._attachSlot(res.slot, isUnix, res.pending, null);",
+        "    if (!this._refd) native.unref(this._slot);",
+        "    if (!res.pending) {",
+        "      process.nextTick(function() {",
+        "        if (self._closed || self.destroyed) return;",
+        "        self._connecting = false;",
+        "        self._refreshAddrs();",
+        "        self._resetTimer();",
+        "        self.emit('connect');",
+        "        self.emit('ready');",
+        "      });",
+        "    }",
+        "    return this;",
+        "  }",
+        "  _read(size) {",
+        "    if (this._slot >= 0 && !this._closed && !this._ended) native.resume(this._slot);",
+        "  }",
+        "  _write(chunk, enc, cb) {",
+        "    if (this._slot < 0 || this._closed) { cb(new Error('This socket has been ended by the other party')); return; }",
+        "    var buf = Buffer.isBuffer(chunk) ? chunk : (chunk instanceof Uint8Array ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(String(chunk), enc || 'utf8'));",
+        "    this.bytesWritten += buf.length;",
+        "    var r = native.write(this._slot, buf);",
+        "    if (r < 0) { cb(errnoErr('write', -r)); return; }",
+        "    this._resetTimer();",
+        "    cb(null);",
+        "  }",
+        "  _final(cb) {",
+        "    if (this._slot >= 0 && !this._closed) native.shutdownWr(this._slot);",
+        "    cb(null);",
+        "  }",
+        "  _destroy(err, cb) {",
+        "    this._clearTimer();",
+        "    if (err) this._hadError = true;",
+        "    if (this._slot >= 0 && !this._closed) {",
+        "      var s = this._slot;",
+        "      this._slot = -1;",
+        "      this._closed = true;",
+        "      native.close(s);",
+        "    }",
+        "    var self = this;",
+        "    var srv = this._server;",
+        "    this._server = null;",
+        "    if (srv) srv._onSocketClosed(self);",
+        "    cb(err);",
+        "  }",
+        "  _finishClose(hadErr) {",
+        "    if (this._closed) return;",
+        "    this._clearTimer();",
+        "    this._slot = -1;",
+        "    this._closed = true;",
+        "    this._readableState.destroyed = true;",
+        "    this._writableState.destroyed = true;",
+        "    var srv = this._server;",
+        "    this._server = null;",
+        "    if (srv) srv._onSocketClosed(this);",
+        "    this.emit('close', !!(hadErr || this._hadError));",
+        "  }",
+        "  pause() { if (this._slot >= 0 && !this._closed) native.pause(this._slot); return super.pause(); }",
+        "  resume() { if (this._slot >= 0 && !this._closed && !this._ended) native.resume(this._slot); return super.resume(); }",
+        "  setNoDelay(noDelay) { if (this._slot >= 0 && !this._closed) native.setNoDelay(this._slot, noDelay !== false); return this; }",
+        "  setKeepAlive(enable, delay) { if (this._slot >= 0 && !this._closed) native.setKeepAlive(this._slot, !!enable, delay || 0); return this; }",
+        "  _clearTimer() { if (this._timer) { clearTimeout(this._timer); this._timer = null; } }",
+        "  _resetTimer() {",
+        "    this._clearTimer();",
+        "    if (this._timeoutMs > 0 && !this._closed && !this.destroyed) {",
+        "      var self = this;",
+        "      this._timer = setTimeout(function() { self._timer = null; self.emit('timeout'); }, this._timeoutMs);",
+        "      if (this._timer && this._timer.unref) this._timer.unref();",
+        "    }",
+        "  }",
+        "  setTimeout(msecs, cb) {",
+        "    this._timeoutMs = msecs | 0;",
+        "    if (cb) this.once('timeout', cb);",
+        "    this._resetTimer();",
+        "    return this;",
+        "  }",
+        "  ref() { this._refd = true; if (this._slot >= 0 && !this._closed) native.ref(this._slot); return this; }",
+        "  unref() { this._refd = false; if (this._slot >= 0 && !this._closed) native.unref(this._slot); return this; }",
+        "}",
+        "class Server extends EventEmitter {",
+        "  constructor(opts, listener) {",
+        "    super();",
+        "    if (typeof opts === 'function') { listener = opts; opts = {}; }",
+        "    this._opts = opts || {};",
+        "    this._slot = -1;",
+        "    this._isUnix = false;",
+        "    this._conns = new Set();",
+        "    this._closing = false;",
+        "    this._refd = true;",
+        "    this.listening = false;",
+        "    this.maxConnections = 0;",
+        "    if (typeof listener === 'function') this.on('connection', listener);",
+        "  }",
+        "  listen() {",
+        "    var args = arguments;",
+        "    var opts = {};",
+        "    var cb = null;",
+        "    if (typeof args[0] === 'object' && args[0] !== null) {",
+        "      opts = args[0];",
+        "      if (typeof args[1] === 'function') cb = args[1];",
+        "    } else if (typeof args[0] === 'string' && !(Number(args[0]) >= 0 && args[0] !== '')) {",
+        "      opts = { path: args[0] };",
+        "      if (typeof args[1] === 'function') cb = args[1];",
+        "    } else {",
+        "      opts.port = args[0] === undefined ? 0 : Number(args[0]);",
+        "      if (typeof args[1] === 'function') cb = args[1];",
+        "      else if (typeof args[1] === 'string') {",
+        "        opts.host = args[1];",
+        "        if (typeof args[2] === 'function') cb = args[2];",
+        "        else if (typeof args[2] === 'number') { opts.backlog = args[2]; if (typeof args[3] === 'function') cb = args[3]; }",
+        "      } else if (typeof args[1] === 'number') {",
+        "        opts.backlog = args[1];",
+        "        if (typeof args[2] === 'function') cb = args[2];",
+        "      }",
+        "    }",
+        "    if (cb) this.once('listening', cb);",
+        "    var isUnix = !!opts.path;",
+        "    var target = isUnix ? opts.path : (opts.host || '0.0.0.0');",
+        "    var port = isUnix ? 0 : (opts.port | 0);",
+        "    var backlog = opts.backlog || 511;",
+        "    var self = this;",
+        "    var slot;",
+        "    try {",
+        "      slot = native.listen(isUnix, target, port, backlog);",
+        "    } catch (err) {",
+        "      process.nextTick(function() { self.emit('error', err); });",
+        "      return this;",
+        "    }",
+        "    this._slot = slot;",
+        "    this._isUnix = isUnix;",
+        "    this.listening = true;",
+        "    this._closing = false;",
+        "    native.listenBindCb(slot,",
+        "      function(connSlot) {",
+        "        if (self._closing) { native.close(connSlot); return; }",
+        "        var sock = new Socket({ allowHalfOpen: !!self._opts.allowHalfOpen });",
+        "        sock._attachSlot(connSlot, isUnix, false, self);",
+        "        if (!self._refd) native.unref(connSlot);",
+        "        self._conns.add(sock);",
+        "        self.emit('connection', sock);",
+        "      },",
+        "      function(errno) { self.emit('error', errnoErr('accept', errno)); },",
+        "      function() {}",
+        "    );",
+        "    if (!this._refd) native.listenUnref(slot);",
+        "    process.nextTick(function() { if (self.listening) self.emit('listening'); });",
+        "    return this;",
+        "  }",
+        "  address() {",
+        "    if (this._slot < 0) return null;",
+        "    return native.listenAddr(this._slot);",
+        "  }",
+        "  getConnections(cb) {",
+        "    var n = this._conns.size;",
+        "    if (typeof cb === 'function') process.nextTick(function() { cb(null, n); });",
+        "    return this;",
+        "  }",
+        "  _onSocketClosed(sock) {",
+        "    this._conns.delete(sock);",
+        "    if (this._closing && this._conns.size === 0) {",
+        "      var self = this;",
+        "      this._closing = false;",
+        "      process.nextTick(function() { self.emit('close'); });",
+        "    }",
+        "  }",
+        "  close(cb) {",
+        "    if (typeof cb === 'function') this.once('close', cb);",
+        "    if (this._slot >= 0) {",
+        "      native.listenClose(this._slot);",
+        "      this._slot = -1;",
+        "    }",
+        "    this.listening = false;",
+        "    if (this._conns.size === 0) {",
+        "      this._closing = false;",
+        "      var self = this;",
+        "      process.nextTick(function() { self.emit('close'); });",
+        "    } else {",
+        "      this._closing = true;",
+        "    }",
+        "    return this;",
+        "  }",
+        "  ref() { this._refd = true; if (this._slot >= 0) native.listenRef(this._slot); return this; }",
+        "  unref() { this._refd = false; if (this._slot >= 0) native.listenUnref(this._slot); return this; }",
+        "}",
+        "function createServer(opts, listener) { return new Server(opts, listener); }",
+        "function connect() {",
+        "  var s = new Socket();",
+        "  return s.connect.apply(s, arguments);",
+        "}",
+        "var mod = {",
+        "  Socket: Socket,",
+        "  Server: Server,",
+        "  createServer: createServer,",
+        "  createConnection: connect,",
+        "  connect: connect,",
+        "  isIP: isIP,",
+        "  isIPv4: isIPv4,",
+        "  isIPv6: isIPv6",
+        "};",
+        "mod.default = mod;",
+        "return mod;",
+        "})"
+    ]
+    return strings.join(&L, "\n")
+}
+
+pub fn ensureNetModule(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    var cached = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { cached = slot[0].netModVal }
+    })
+    if node_bridge.isObj(cached) { return cached }
+
+    let ee = node_events.ensureEventEmitter(vm)
+    let rmEe = node_bridge.pushTempRoot(vm, ee)
+    let streamMod = node_stream.ensureStreamModule(vm)
+    let rmSt = node_bridge.pushTempRoot(vm, streamMod)
+    let duplex = node_bridge.getProp(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmSt)), node_bridge.internProp(vm, "Duplex"))
+    let rmDup = node_bridge.pushTempRoot(vm, duplex)
+    let bufCtor = node_buffer.ensureBuffer(vm)
+    let rmBuf = node_bridge.pushTempRoot(vm, bufCtor)
+
+    let natOff = node_bridge.newOldPlainObj(vm)
+    let rmNat = node_bridge.pushTempRoot(vm, node_bridge.valObj(natOff))
+    let liveNat = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmNat))
+    node_bridge.installHostMethod(vm, liveNat, "listen", node_env.NHF_NET_LISTEN)
+    node_bridge.installHostMethod(vm, liveNat, "listenBindCb", node_env.NHF_NET_LISTEN_BIND_CB)
+    node_bridge.installHostMethod(vm, liveNat, "listenAddr", node_env.NHF_NET_LISTEN_ADDR)
+    node_bridge.installHostMethod(vm, liveNat, "listenClose", node_env.NHF_NET_LISTEN_CLOSE)
+    node_bridge.installHostMethod(vm, liveNat, "listenRef", node_env.NHF_NET_LISTEN_REF)
+    node_bridge.installHostMethod(vm, liveNat, "listenUnref", node_env.NHF_NET_LISTEN_UNREF)
+    node_bridge.installHostMethod(vm, liveNat, "connect", node_env.NHF_NET_CONNECT)
+    node_bridge.installHostMethod(vm, liveNat, "bindCb", node_env.NHF_NET_BIND_CB)
+    node_bridge.installHostMethod(vm, liveNat, "write", node_env.NHF_NET_WRITE)
+    node_bridge.installHostMethod(vm, liveNat, "shutdownWr", node_env.NHF_NET_SHUTDOWN_WR)
+    node_bridge.installHostMethod(vm, liveNat, "close", node_env.NHF_NET_CLOSE)
+    node_bridge.installHostMethod(vm, liveNat, "addr", node_env.NHF_NET_ADDR)
+    node_bridge.installHostMethod(vm, liveNat, "setNoDelay", node_env.NHF_NET_SET_NODELAY)
+    node_bridge.installHostMethod(vm, liveNat, "setKeepAlive", node_env.NHF_NET_SET_KEEPALIVE)
+    node_bridge.installHostMethod(vm, liveNat, "pause", node_env.NHF_NET_PAUSE)
+    node_bridge.installHostMethod(vm, liveNat, "resume", node_env.NHF_NET_RESUME)
+    node_bridge.installHostMethod(vm, liveNat, "ref", node_env.NHF_NET_REF)
+    node_bridge.installHostMethod(vm, liveNat, "unref", node_env.NHF_NET_UNREF)
+    node_bridge.installHostMethod(vm, liveNat, "isIP", node_env.NHF_NET_IS_IP)
+
+    let src = netJsSource()
+    var factory = node_bridge.JS_UNDEF
+    match node_bridge.evalScriptUrl(vm, &src, "node:net") {
+        Ok(f) { factory = f }
+        Err(e) {
+            node_bridge.popTempRootsTo(vm, rmEe)
+            return node_bridge.throwErr(vm, &e)
+        }
+    }
+    let rmF = node_bridge.pushTempRoot(vm, factory)
+    let args: []node_bridge.JsVal = [
+        node_bridge.tempRootAt(vm, rmEe),
+        node_bridge.tempRootAt(vm, rmDup),
+        node_bridge.tempRootAt(vm, rmBuf),
+        node_bridge.tempRootAt(vm, rmNat)
+    ]
+    match node_bridge.callVal(vm, node_bridge.tempRootAt(vm, rmF), node_bridge.JS_UNDEF, &args) {
+        Ok(modV) {
+            let rmM = node_bridge.pushTempRoot(vm, modV)
+            let out = node_bridge.tempRootAt(vm, rmM)
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) > 0 { slot[0].netModVal = out }
+            })
+            node_bridge.popTempRootsTo(vm, rmEe)
+            return out
+        }
+        Err(e) {
+            node_bridge.popTempRootsTo(vm, rmEe)
+            return node_bridge.throwErr(vm, &e)
+        }
+    }
+}
