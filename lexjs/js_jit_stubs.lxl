@@ -65,6 +65,7 @@ pub type JitStubAddrs = value record {
     pub reExecFastAddr: int
     pub reReplaceFastAddr: int
     pub hasOwnPropFastAddr: int
+    pub collFastAddr: int
     pub slotRepsPtrAddr: int
     pub slotRepUpdateAddr: int
     pub slotRepJoinAddr: int
@@ -3565,6 +3566,189 @@ fn emitT1NativeDispatchHelper(
 }
 
 
+// Native x86-64 L1i fast-path wrapper around `jitCollFast` for Map.{get,has,set} and Set.has!
+// System V C-ABI: RDI=collVal, RSI=keyVal, RDX=valVal, ECX=natId, R8D=bagSym, R14=cageBase, R15=TAG_INT.
+// Handles TAG_ISTR (0..6B), TAG_INT, and small-linear TAG_OBJ with ZERO C-ABI/percell overhead; tails to slowAddr on miss/growth.
+fn emitCollFastHelper(slowAddr: int): []byte {
+    var b = x64_v3.newBuf(896)
+    var toSlow: []int = []
+    b.push(x64_v3.R12); b.push(x64_v3.R13)
+    // Filter natId: NAT_MAP_GET, NAT_MAP_HAS, NAT_MAP_SET, NAT_SET_HAS
+    b.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_MAP_GET)); let pN1 = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_MAP_HAS)); let pN2 = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_MAP_SET)); let pN3 = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_SET_HAS)); append(mut &toSlow, b.jccRel32(x64_v3.CC_NE))
+    patchJitAll(mut &b, &[pN1, pN2, pN3], b.pos())
+    // Check coll shape & clean bag (inline[2] == JS_UNDEF)
+    b.mov32RR(x64_v3.R9, x64_v3.RDI) // cOff
+    b.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, 0)
+    b.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_SET_HAS)); let pChkSet = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(x64_v3.R10, int(js_cage.SCHEMA_MAP)); append(mut &toSlow, b.jccRel32(x64_v3.CC_NE))
+    let pShOk = b.jmpRel32()
+    b.patchRel32(pChkSet, b.pos())
+    b.cmp32Imm(x64_v3.R10, int(js_cage.SCHEMA_SET)); append(mut &toSlow, b.jccRel32(x64_v3.CC_NE))
+    b.patchRel32(pShOk, b.pos())
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R9, 1, 24)
+    emitJitCmpImm64(mut &b, x64_v3.R10, x64_v3.RAX, js_val.JS_UNDEF)
+    append(mut &toSlow, b.jccRel32(x64_v3.CC_NE))
+    // Load kArr -> kOff (R10), kLen (R11d), kBuf (R12d)
+    b.movLoad64Sib(x64_v3.R10, x64_v3.R14, x64_v3.R9, 1, 8)
+    append(mut &toSlow, emitJitTagJcc(mut &b, x64_v3.RAX, x64_v3.R10, js_val.TAG16_OBJ, x64_v3.CC_NE))
+    b.mov32RR(x64_v3.R10, x64_v3.R10)
+    b.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R10, 1, 8) // kLen
+    b.movLoad32Sib(x64_v3.R12, x64_v3.R14, x64_v3.R10, 1, 4)
+    b.and32Imm(x64_v3.R12, -8) // kBuf
+    b.test32RR(x64_v3.R11, x64_v3.R11); let pEmpty1 = b.jccRel32(x64_v3.CC_LE)
+    b.test32RR(x64_v3.R12, x64_v3.R12); let pEmpty2 = b.jccRel32(x64_v3.CC_E)
+
+    // Classify key tag: R13d = 0 (TAG_ISTR/OBJ exact-eq only), 1 (TAG_INT — bail if float entry seen!)
+    b.movRR(x64_v3.RAX, x64_v3.RSI); b.shrImm(x64_v3.RAX, 48)
+    b.mov32RR(x64_v3.R10, x64_v3.RAX); b.sub32Imm(x64_v3.R10, int(js_val.TAG16_ISTR_BASE))
+    b.cmp32Imm(x64_v3.R10, 6); let pKeyIstr = b.jccRel32(x64_v3.CC_BE)
+    b.cmp32Imm(x64_v3.RAX, int(js_val.TAG16_INT)); let pKeyInt = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(x64_v3.RAX, int(js_val.TAG16_OBJ)); let pKeyObj = b.jccRel32(x64_v3.CC_E)
+    append(mut &toSlow, b.jmpRel32())
+
+    // Case 1: TAG_OBJ -> linear-only fast path (<= 8 entries, no GC-epoch rehash check needed!)
+    b.patchRel32(pKeyObj, b.pos())
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R9, 1, 40)
+    append(mut &toSlow, emitJitTagJcc(mut &b, x64_v3.R10, x64_v3.RAX, js_val.TAG16_OBJ, x64_v3.CC_E))
+    b.xor32RR(x64_v3.R13, x64_v3.R13)
+    let pGoLinObj = b.jmpRel32()
+
+    // Case 2: TAG_ISTR -> R13d = 0; check hVal
+    b.patchRel32(pKeyIstr, b.pos())
+    b.xor32RR(x64_v3.R13, x64_v3.R13)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R9, 1, 40)
+    let pIstrLin = emitJitTagJcc(mut &b, x64_v3.R10, x64_v3.RAX, js_val.TAG16_OBJ, x64_v3.CC_NE)
+    b.mov32RR(x64_v3.R11, x64_v3.RAX) // hOff
+    b.movRR(x64_v3.RAX, x64_v3.RSI); b.shrImm(x64_v3.RAX, 48); b.sub32Imm(x64_v3.RAX, int(js_val.TAG16_ISTR_BASE)) // ln
+    b.movImm32(x64_v3.R10, -2128831035) // 2166136261 (FNV-1a offset basis)
+    b.test32RR(x64_v3.RAX, x64_v3.RAX); let pIstrHashDone = b.jccRel32(x64_v3.CC_E)
+    b.push(x64_v3.RSI)
+    let istrHLoop = b.pos()
+    b.movzx8(x64_v3.R13, x64_v3.RSI)
+    b.xor32RR(x64_v3.R10, x64_v3.R13)
+    b.imul32RRI(x64_v3.R10, x64_v3.R10, 16777619)
+    b.shrImm(x64_v3.RSI, 8)
+    b.sub32Imm(x64_v3.RAX, 1); b.patchRel32(b.jccRel32(x64_v3.CC_NE), istrHLoop)
+    b.pop(x64_v3.RSI)
+    b.xor32RR(x64_v3.R13, x64_v3.R13)
+    b.patchRel32(pIstrHashDone, b.pos())
+    let pGoHashIstr = b.jmpRel32()
+
+    // Case 3: TAG_INT -> R13d = 1; check hVal
+    b.patchRel32(pKeyInt, b.pos())
+    b.movImm32(x64_v3.R13, 1)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R9, 1, 40)
+    let pIntLin = emitJitTagJcc(mut &b, x64_v3.R10, x64_v3.RAX, js_val.TAG16_OBJ, x64_v3.CC_NE)
+    b.mov32RR(x64_v3.R11, x64_v3.RAX) // hOff
+    b.cvtsi2sdXmmR32(0, x64_v3.RSI); b.movqR64Xmm(x64_v3.R10, 0)
+    b.movRR(x64_v3.RAX, x64_v3.R10); b.shrImm(x64_v3.RAX, 32); b.xor32RR(x64_v3.R10, x64_v3.RAX)
+    b.imul32RRI(x64_v3.R10, x64_v3.R10, -1640531535)
+    b.mov32RR(x64_v3.RAX, x64_v3.R10); b.shr32Imm(x64_v3.RAX, 16); b.xor32RR(x64_v3.R10, x64_v3.RAX)
+
+    // Hash-table probe: R9d=cOff, R10d=hash, R11d=hOff, R12d=kBuf, R13d=isIntKey
+    b.patchRel32(pGoHashIstr, b.pos())
+    b.movLoad32Sib(x64_v3.R11, x64_v3.R14, x64_v3.R11, 1, 4); b.and32Imm(x64_v3.R11, -8) // hBuf
+    b.test32RR(x64_v3.R11, x64_v3.R11); append(mut &toSlow, b.jccRel32(x64_v3.CC_E))
+    b.testMem8ImmSib(x64_v3.R14, x64_v3.R11, 1, 16, byte(1)); append(mut &toSlow, b.jccRel32(x64_v3.CC_NE))
+    b.push(x64_v3.RBX); b.push(x64_v3.RBP)
+    b.movLoad32Sib(x64_v3.RBX, x64_v3.R14, x64_v3.R11, 1, 24) // mask
+    b.and32RR(x64_v3.R10, x64_v3.RBX) // slot = hash & mask
+    b.movImm32(x64_v3.RBP, 16)
+    let hProbeTop = b.pos()
+    b.leaSib(x64_v3.RAX, x64_v3.R11, x64_v3.R10, 8, 40)
+    b.movLoad32Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RAX, 1, 0)
+    b.test32RR(x64_v3.RAX, x64_v3.RAX); let pHNotFound = b.jccRel32(x64_v3.CC_E)
+    let pHTomb = b.jccRel32(x64_v3.CC_S)
+    b.sub32Imm(x64_v3.RAX, 1)
+    b.leaSib(x64_v3.RAX, x64_v3.R12, x64_v3.RAX, 8, 8)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RAX, 1, 0)
+    b.cmpRR(x64_v3.RAX, x64_v3.RSI); let pHFound = b.jccRel32(x64_v3.CC_E)
+    b.test32RR(x64_v3.R13, x64_v3.R13); let pHNext = b.jccRel32(x64_v3.CC_E)
+    b.shrImm(x64_v3.RAX, 48); b.and32Imm(x64_v3.RAX, 0x7FFF); b.cmp32Imm(x64_v3.RAX, int(js_val.TAG16_NAN))
+    let pHFloatBail = b.jccRel32(x64_v3.CC_B)
+    b.patchRel32(pHNext, b.pos()); b.patchRel32(pHTomb, b.pos())
+    b.add32Imm(x64_v3.R10, 1); b.and32RR(x64_v3.R10, x64_v3.RBX)
+    b.sub32Imm(x64_v3.RBP, 1); b.patchRel32(b.jccRel32(x64_v3.CC_NE), hProbeTop)
+    b.patchRel32(pHFloatBail, b.pos())
+    b.pop(x64_v3.RBP); b.pop(x64_v3.RBX); append(mut &toSlow, b.jmpRel32())
+    b.patchRel32(pHNotFound, b.pos())
+    b.pop(x64_v3.RBP); b.pop(x64_v3.RBX); let pHashMiss = b.jmpRel32()
+    b.patchRel32(pHFound, b.pos())
+    b.leaSib(x64_v3.RAX, x64_v3.R11, x64_v3.R10, 8, 40)
+    b.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.RAX, 1, 0); b.sub32Imm(x64_v3.R10, 1) // R10d = idx
+    b.pop(x64_v3.RBP); b.pop(x64_v3.RBX); let pHashHit = b.jmpRel32()
+
+    // Small linear scan (<= 8 entries): R9d=cOff, R11d=kLen, R12d=kBuf, R13d=isIntKey
+    let linEntry = b.pos()
+    b.patchRel32(pGoLinObj, linEntry); b.patchRel32(pIstrLin, linEntry); b.patchRel32(pIntLin, linEntry)
+    b.movLoad32Sib(x64_v3.R10, x64_v3.R14, x64_v3.R12, 1, 4) // kCap
+    b.cmp32RR(x64_v3.R11, x64_v3.R10); let pLenOk = b.jccRel32(x64_v3.CC_BE)
+    b.mov32RR(x64_v3.R11, x64_v3.R10)
+    b.patchRel32(pLenOk, b.pos())
+    b.xor32RR(x64_v3.R10, x64_v3.R10)
+    let linLoop = b.pos()
+    b.cmp32RR(x64_v3.R10, x64_v3.R11); let pLinMiss = b.jccRel32(x64_v3.CC_AE)
+    b.leaSib(x64_v3.RAX, x64_v3.R12, x64_v3.R10, 8, 8)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RAX, 1, 0)
+    b.cmpRR(x64_v3.RAX, x64_v3.RSI); let pLinHit = b.jccRel32(x64_v3.CC_E)
+    b.test32RR(x64_v3.R13, x64_v3.R13); let pLinNext = b.jccRel32(x64_v3.CC_E)
+    b.shrImm(x64_v3.RAX, 48); b.and32Imm(x64_v3.RAX, 0x7FFF); b.cmp32Imm(x64_v3.RAX, int(js_val.TAG16_NAN))
+    append(mut &toSlow, b.jccRel32(x64_v3.CC_B))
+    b.patchRel32(pLinNext, b.pos())
+    b.add32Imm(x64_v3.R10, 1); b.patchRel32(b.jmpRel32(), linLoop)
+
+    // MISS path: MAP_SET -> slow (insert); MAP_GET -> JS_UNDEF; MAP_HAS/SET_HAS -> JS_FALSE
+    let missJoin = b.pos()
+    patchJitAll(mut &b, &[pEmpty1, pEmpty2, pHashMiss, pLinMiss], missJoin)
+    b.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_MAP_SET)); append(mut &toSlow, b.jccRel32(x64_v3.CC_E))
+    b.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_MAP_GET)); let pMissHas = b.jccRel32(x64_v3.CC_NE)
+    b.movImm64(x64_v3.RAX, js_val.JS_UNDEF); b.pop(x64_v3.R13); b.pop(x64_v3.R12); b.ret()
+    b.patchRel32(pMissHas, b.pos())
+    b.movImm64(x64_v3.RAX, js_val.JS_FALSE); b.pop(x64_v3.R13); b.pop(x64_v3.R12); b.ret()
+
+    // HIT path: R9d=cOff, R10d=idx
+    let hitJoin = b.pos()
+    b.patchRel32(pHashHit, hitJoin); b.patchRel32(pLinHit, hitJoin)
+    b.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_MAP_HAS)); let pHitTrue1 = b.jccRel32(x64_v3.CC_E)
+    b.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_SET_HAS)); let pHitTrue2 = b.jccRel32(x64_v3.CC_E)
+    b.movLoad64Sib(x64_v3.R11, x64_v3.R14, x64_v3.R9, 1, 16)
+    append(mut &toSlow, emitJitTagJcc(mut &b, x64_v3.RAX, x64_v3.R11, js_val.TAG16_OBJ, x64_v3.CC_NE))
+    b.mov32RR(x64_v3.R11, x64_v3.R11)
+    b.movLoad32Sib(x64_v3.R12, x64_v3.R14, x64_v3.R11, 1, 4); b.and32Imm(x64_v3.R12, -8)
+    b.test32RR(x64_v3.R12, x64_v3.R12); append(mut &toSlow, b.jccRel32(x64_v3.CC_E))
+    b.movLoad32Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R12, 1, 4) // vCap
+    b.cmp32RR(x64_v3.R10, x64_v3.RAX); append(mut &toSlow, b.jccRel32(x64_v3.CC_AE))
+    b.cmp32Imm(x64_v3.RCX, int(js_vm.NAT_MAP_SET)); let pDoSet = b.jccRel32(x64_v3.CC_E)
+    b.leaSib(x64_v3.RAX, x64_v3.R12, x64_v3.R10, 8, 8)
+    b.movLoad64Sib(x64_v3.RAX, x64_v3.R14, x64_v3.RAX, 1, 0)
+    b.pop(x64_v3.R13); b.pop(x64_v3.R12); b.ret()
+
+    b.patchRel32(pDoSet, b.pos())
+    b.leaSib(x64_v3.RAX, x64_v3.R12, x64_v3.R10, 8, 8)
+    b.movStore64Sib(x64_v3.R14, x64_v3.RAX, 1, 0, x64_v3.RDX)
+    b.movLoad32Sib(x64_v3.RAX, x64_v3.R14, x64_v3.R11, 1, 16)
+    b.or32Imm(x64_v3.RAX, 1)
+    b.movStore32Sib(x64_v3.R14, x64_v3.R11, 1, 16, x64_v3.RAX)
+    b.movRR(x64_v3.RAX, x64_v3.RDX)
+    b.mov32RR(x64_v3.R10, x64_v3.R11)
+    emitCardBarrier(mut &b, x64_v3.R10)
+    b.movRR(x64_v3.RAX, x64_v3.RDI)
+    b.pop(x64_v3.R13); b.pop(x64_v3.R12); b.ret()
+
+    b.patchRel32(pHitTrue1, b.pos()); b.patchRel32(pHitTrue2, b.pos())
+    b.movImm64(x64_v3.RAX, js_val.JS_TRUE); b.pop(x64_v3.R13); b.pop(x64_v3.R12); b.ret()
+
+    patchJitAll(mut &b, &toSlow, b.pos())
+    b.pop(x64_v3.R13); b.pop(x64_v3.R12)
+    b.movImm64(x64_v3.R10, js_val.intBitsToU64(slowAddr))
+    b.jmpReg(x64_v3.R10)
+    return b.bytes
+}
+
+
 pub fn emitJitStartupStubs(inp: &JitStubInputs): JitStubAddrs {
     let arenaRw = inp.arenaRw
     let arenaAddr = inp.arenaAddr
@@ -3642,7 +3826,10 @@ pub fn emitJitStartupStubs(inp: &JitStubInputs): JitStubAddrs {
     let t1PropColdOff = placeStubTop(arenaRw, mut &stubTop, &t1PropColdCode)
     let megaMethCode = emitMegaMethFastHelper(fnTableAddr, inp.directNatCallAddr, inp.domMethFastAddr)
     let megaMethOff = placeStubTop(arenaRw, mut &stubTop, &megaMethCode)
-    let t1NatDispCode = emitT1NativeDispatchHelper(fnTableAddr, fnTableAddr + jrt.FN_TABLE_BYTES - 32, arenaAddr + t1BridgeOff, inp.directNatCallAddr, arenaAddr + ccaWrapOff, inp.parseIntStrAddr, arenaAddr + reTestOff, arenaAddr + reExecOff, inp.collFastAddr)
+    let collFastCode = if inp.collFastAddr != 0 { emitCollFastHelper(inp.collFastAddr) } else { [] }
+    let collFastOff = if len(collFastCode) > 0 { placeStubTop(arenaRw, mut &stubTop, &collFastCode) } else { 0 }
+    let effCollFastAddr = if len(collFastCode) > 0 { arenaAddr + collFastOff } else { inp.collFastAddr }
+    let t1NatDispCode = emitT1NativeDispatchHelper(fnTableAddr, fnTableAddr + jrt.FN_TABLE_BYTES - 32, arenaAddr + t1BridgeOff, inp.directNatCallAddr, arenaAddr + ccaWrapOff, inp.parseIntStrAddr, arenaAddr + reTestOff, arenaAddr + reExecOff, effCollFastAddr)
     let t1NatDispOff = placeStubTop(arenaRw, mut &stubTop, &t1NatDispCode)
     var l2ChkI32ToIntOff = 0
     let l2ChkI32Code = emitL2CheckI32ColdHelper(mut &l2ChkI32ToIntOff)
@@ -3688,7 +3875,7 @@ pub fn emitJitStartupStubs(inp: &JitStubInputs): JitStubAddrs {
         fastStrAddAddr: arenaAddr + fastStrAddFlatOff, fastStrCat3Addr: arenaAddr + fastStrCat3Off,
         fastStrEqAddr: arenaAddr + fastStrEqOff, strCharCodeAtAddr: arenaAddr + ccaWrapOff,
         reTestFastAddr: arenaAddr + reTestOff, reExecFastAddr: arenaAddr + reExecOff, reReplaceFastAddr: arenaAddr + reRepOff,
-        hasOwnPropFastAddr: arenaAddr + hasOwnOff, slotRepsPtrAddr: slotRepsPtrAddr,
+        hasOwnPropFastAddr: arenaAddr + hasOwnOff, collFastAddr: effCollFastAddr, slotRepsPtrAddr: slotRepsPtrAddr,
         slotRepUpdateAddr: arenaAddr + slotRepUpdOff, slotRepJoinAddr: arenaAddr + slotRepJoinOff,
         wpFireStubAddr: arenaAddr + wpFireStubOff, looseEqColdAddr: arenaAddr + looseEqColdOff,
         t1PropColdAddr: arenaAddr + t1PropColdOff, megaMethCallAddr: arenaAddr + megaMethOff,
