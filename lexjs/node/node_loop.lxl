@@ -1,0 +1,963 @@
+// node_loop: Node.js-compatible event loop & O(log N) binary min-heap timers.
+//
+// Turn order matching Node.js:
+//   1. Drain process.nextTick queue (FIFO) + JS microtasks until both empty.
+//   2. Timers phase: pop all ready timers (dueNs <= nowNs); re-push intervals;
+//      drain nextTick + microtasks after EACH callback.
+//   3. Async I/O completions hook (pendingIo + activeIoHandles for Phases 3 & 4).
+//   4. Check phase (setImmediate): drain current batch only; new immediates run next turn;
+//      drain nextTick + microtasks after EACH callback.
+//   5. Close callbacks queue; drain nextTick + microtasks after EACH callback.
+//   6. Park / exit check: emit 'beforeExit' when refCount == 0; if listeners schedule work,
+//      keep looping; otherwise emit 'exit' once and finish.
+
+import "task"
+import "./node_bridge"
+import "./node_env"
+
+// ---------------------------------------------------------------- Binary Min-Heap on (dueNs, seq)
+
+fn heapLess(a: node_env.TimerHeapItem, b: node_env.TimerHeapItem): bool {
+    if a.dueNs != b.dueNs { return a.dueNs < b.dueNs }
+    return a.seq < b.seq
+}
+
+fn heapPush(heap: mut &[]node_env.TimerHeapItem, item: node_env.TimerHeapItem) {
+    var i = len(heap)
+    append(mut &heap, item)
+    while i > 0 {
+        let p = (i - 1) >> 1
+        if !heapLess(heap[i], heap[p]) { break }
+        let tmp = heap[p]
+        heap[p] = heap[i]
+        heap[i] = tmp
+        i = p
+    }
+}
+
+fn heapPop(heap: mut &[]node_env.TimerHeapItem): node_env.TimerHeapItem {
+    let top = heap[0]
+    let last = pop(mut &heap)
+    if len(heap) > 0 {
+        heap[0] = last
+        var i = 0
+        let n = len(heap)
+        while true {
+            let l = (i << 1) + 1
+            let r = l + 1
+            var sm = i
+            if l < n && heapLess(heap[l], heap[sm]) { sm = l }
+            if r < n && heapLess(heap[r], heap[sm]) { sm = r }
+            if sm == i { break }
+            let tmp = heap[i]
+            heap[i] = heap[sm]
+            heap[sm] = tmp
+            i = sm
+        }
+    }
+    return top
+}
+
+// ---------------------------------------------------------------- Timeout / Immediate Objects
+
+fn ensureTimerProtos(vm: mut &node_bridge.Vm) {
+    var tp = node_bridge.JS_UNDEF
+    var ip = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 {
+            tp = slot[0].timeoutProtoVal
+            ip = slot[0].immediateProtoVal
+        }
+    })
+    if node_bridge.isObj(tp) && node_bridge.isObj(ip) { return }
+
+    let tpOff = node_bridge.newOldPlainObj(vm)
+    let rmT = node_bridge.pushTempRoot(vm, node_bridge.valObj(tpOff))
+    let liveTp = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmT))
+    node_bridge.installHostMethod(vm, liveTp, "ref", node_env.NHF_TIMER_REF)
+    node_bridge.installHostMethod(vm, liveTp, "unref", node_env.NHF_TIMER_UNREF)
+    node_bridge.installHostMethod(vm, liveTp, "hasRef", node_env.NHF_TIMER_HAS_REF)
+    node_bridge.installHostMethod(vm, liveTp, "refresh", node_env.NHF_TIMER_REFRESH)
+    let tpPrimSym = node_bridge.symToPrimitive(vm)
+    let tpPrimFn = vm.makeHostNativeFn(node_env.NHF_TIMER_TO_PRIM)
+    node_bridge.setProp(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmT)), tpPrimSym, tpPrimFn)
+
+    let ipOff = node_bridge.newOldPlainObj(vm)
+    let rmI = node_bridge.pushTempRoot(vm, node_bridge.valObj(ipOff))
+    let liveIp = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmI))
+    node_bridge.installHostMethod(vm, liveIp, "ref", node_env.NHF_IMM_REF)
+    node_bridge.installHostMethod(vm, liveIp, "unref", node_env.NHF_IMM_UNREF)
+    node_bridge.installHostMethod(vm, liveIp, "hasRef", node_env.NHF_IMM_HAS_REF)
+    let ipPrimFn = vm.makeHostNativeFn(node_env.NHF_IMM_TO_PRIM)
+    node_bridge.setProp(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmI)), tpPrimSym, ipPrimFn)
+
+    let tVal = node_bridge.tempRootAt(vm, rmT)
+    let iVal = node_bridge.tempRootAt(vm, rmI)
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 {
+            slot[0].timeoutProtoVal = tVal
+            slot[0].immediateProtoVal = iVal
+        }
+    })
+    node_bridge.popTempRootsTo(vm, rmT)
+}
+
+fn freeTimerEntry(env: mut &node_env.NodeEnv, slot: int) {
+    if slot < 0 || slot >= len(env.timers) { return }
+    let te = env.timers[slot]
+    if !te.alive { return }
+    if te.hasRef && !te.cancelled { env.refTimers -= 1 }
+    if te.fnHandle >= 0 { env.freeHandle(te.fnHandle) }
+    if te.argsHandle >= 0 { env.freeHandle(te.argsHandle) }
+    if te.objHandle >= 0 { env.freeHandle(te.objHandle) }
+    env.timers[slot] = node_env.TimerEntry{
+        alive: false, cancelled: true, isInterval: false, hasRef: false,
+        id: 0, seq: 0, delayNs: 0, dueNs: 0,
+        fnHandle: -1, argsHandle: -1, objHandle: -1
+    }
+    append(mut &env.timerFree, slot)
+}
+
+fn freeImmediateEntry(env: mut &node_env.NodeEnv, slot: int) {
+    if slot < 0 || slot >= len(env.immediates) { return }
+    let ie = env.immediates[slot]
+    if !ie.alive { return }
+    if ie.hasRef && !ie.cancelled { env.refImmediates -= 1 }
+    if ie.fnHandle >= 0 { env.freeHandle(ie.fnHandle) }
+    if ie.argsHandle >= 0 { env.freeHandle(ie.argsHandle) }
+    if ie.objHandle >= 0 { env.freeHandle(ie.objHandle) }
+    env.immediates[slot] = node_env.ImmediateEntry{
+        alive: false, cancelled: true, hasRef: false,
+        id: 0, fnHandle: -1, argsHandle: -1, objHandle: -1
+    }
+    append(mut &env.immediateFree, slot)
+}
+
+fn lookupTimerSlot(env: &node_env.NodeEnv, arg: node_bridge.JsVal, vm: mut &node_bridge.Vm): int {
+    if node_bridge.isObj(arg) {
+        let sym = node_bridge.internProp(vm, "__timerSlot")
+        let sv = node_bridge.rawOwnProp(vm, node_bridge.asIdx(arg), sym)
+        if node_bridge.isInt(sv) {
+            let slot = int(node_bridge.asInt(sv))
+            if slot >= 0 && slot < len(env.timers) && env.timers[slot].alive {
+                let idSym = node_bridge.internProp(vm, "__timerId")
+                let iv = node_bridge.rawOwnProp(vm, node_bridge.asIdx(arg), idSym)
+                if node_bridge.isInt(iv) && int(node_bridge.asInt(iv)) == env.timers[slot].id {
+                    return slot
+                }
+            }
+            return -1
+        }
+    }
+    if node_bridge.isNumber(arg) {
+        let id = int(node_bridge.toI32(vm, arg))
+        for i in 0..len(env.timers) {
+            if env.timers[i].alive && !env.timers[i].cancelled && env.timers[i].id == id {
+                return i
+            }
+        }
+    }
+    return -1
+}
+
+fn lookupImmediateSlot(env: &node_env.NodeEnv, arg: node_bridge.JsVal, vm: mut &node_bridge.Vm): int {
+    if node_bridge.isObj(arg) {
+        let sym = node_bridge.internProp(vm, "__immSlot")
+        let sv = node_bridge.rawOwnProp(vm, node_bridge.asIdx(arg), sym)
+        if node_bridge.isInt(sv) {
+            let slot = int(node_bridge.asInt(sv))
+            if slot >= 0 && slot < len(env.immediates) && env.immediates[slot].alive {
+                let idSym = node_bridge.internProp(vm, "__immId")
+                let iv = node_bridge.rawOwnProp(vm, node_bridge.asIdx(arg), idSym)
+                if node_bridge.isInt(iv) && int(node_bridge.asInt(iv)) == env.immediates[slot].id {
+                    return slot
+                }
+            }
+            return -1
+        }
+    }
+    if node_bridge.isNumber(arg) {
+        let id = int(node_bridge.toI32(vm, arg))
+        for i in 0..len(env.immediates) {
+            if env.immediates[i].alive && !env.immediates[i].cancelled && env.immediates[i].id == id {
+                return i
+            }
+        }
+    }
+    return -1
+}
+
+pub fn scheduleTimer(vm: mut &node_bridge.Vm, fnVal: node_bridge.JsVal, delayMs: float, extraArgs: &[node_bridge.JsVal], isInterval: bool): node_bridge.JsVal {
+    ensureTimerProtos(vm)
+    let rmFn = node_bridge.pushTempRoot(vm, fnVal)
+    var argsArrVal = node_bridge.JS_UNDEF
+    if len(extraArgs) > 0 {
+        let arrOff = node_bridge.newArray(vm, len(extraArgs))
+        let rmA = node_bridge.pushTempRoot(vm, node_bridge.valObj(arrOff))
+        let liveA = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmA))
+        for i in 0..len(extraArgs) { node_bridge.arrPush(vm, liveA, extraArgs[i]) }
+        argsArrVal = node_bridge.tempRootAt(vm, rmA)
+        node_bridge.popTempRootsTo(vm, rmA)
+    }
+    let rmArgs = node_bridge.pushTempRoot(vm, argsArrVal)
+
+    var tpVal = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { tpVal = slot[0].timeoutProtoVal }
+    })
+    let objOff = node_bridge.newObjWithProto(vm, node_bridge.asIdx(tpVal))
+    let rmObj = node_bridge.pushTempRoot(vm, node_bridge.valObj(objOff))
+
+    let clampedMs = if delayMs < 0.0f || delayMs != delayMs { 0.0f } else if delayMs > 2147483647.0f { 2147483647.0f } else { delayMs }
+    let delayNs = int(clampedMs * 1000000.0f)
+    let dueNs = node_bridge.monoNs() + delayNs
+    let liveFn = node_bridge.tempRootAt(vm, rmFn)
+    let liveArgs = node_bridge.tempRootAt(vm, rmArgs)
+    let liveObj = node_bridge.tempRootAt(vm, rmObj)
+
+    var outId = 0
+    var outSlot = 0
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 { return }
+        let fnH = slot[0].allocHandle(liveFn)
+        let argsH = if node_bridge.isObj(liveArgs) { slot[0].allocHandle(liveArgs) } else { -1 }
+        let objH = slot[0].allocHandle(liveObj)
+        let id = slot[0].nextTimerId
+        slot[0].nextTimerId += 1
+        let seq = slot[0].nextTimerSeq
+        slot[0].nextTimerSeq += 1
+        let entry = node_env.TimerEntry{
+            alive: true, cancelled: false, isInterval: isInterval, hasRef: true,
+            id: id, seq: seq, delayNs: delayNs, dueNs: dueNs,
+            fnHandle: fnH, argsHandle: argsH, objHandle: objH
+        }
+        var tSlot = 0
+        if len(slot[0].timerFree) > 0 {
+            tSlot = pop(mut &slot[0].timerFree)
+            slot[0].timers[tSlot] = entry
+        } else {
+            tSlot = len(slot[0].timers)
+            append(mut &slot[0].timers, entry)
+        }
+        slot[0].refTimers += 1
+        heapPush(mut &slot[0].timerHeap, node_env.TimerHeapItem{dueNs: dueNs, seq: seq, slot: tSlot})
+        outId = id
+        outSlot = tSlot
+    })
+
+    let liveObjOff = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmObj))
+    node_bridge.defineHiddenProp(vm, liveObjOff, "__timerSlot", node_bridge.valInt(i32(outSlot)))
+    node_bridge.defineHiddenProp(vm, liveObjOff, "__timerId", node_bridge.valInt(i32(outId)))
+    node_bridge.defineHiddenProp(vm, liveObjOff, "_idleTimeout", node_bridge.valNum(clampedMs))
+    let out = node_bridge.tempRootAt(vm, rmObj)
+    node_bridge.popTempRootsTo(vm, rmFn)
+    return out
+}
+
+pub fn scheduleImmediate(vm: mut &node_bridge.Vm, fnVal: node_bridge.JsVal, extraArgs: &[node_bridge.JsVal]): node_bridge.JsVal {
+    ensureTimerProtos(vm)
+    let rmFn = node_bridge.pushTempRoot(vm, fnVal)
+    var argsArrVal = node_bridge.JS_UNDEF
+    if len(extraArgs) > 0 {
+        let arrOff = node_bridge.newArray(vm, len(extraArgs))
+        let rmA = node_bridge.pushTempRoot(vm, node_bridge.valObj(arrOff))
+        let liveA = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmA))
+        for i in 0..len(extraArgs) { node_bridge.arrPush(vm, liveA, extraArgs[i]) }
+        argsArrVal = node_bridge.tempRootAt(vm, rmA)
+        node_bridge.popTempRootsTo(vm, rmA)
+    }
+    let rmArgs = node_bridge.pushTempRoot(vm, argsArrVal)
+
+    var ipVal = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { ipVal = slot[0].immediateProtoVal }
+    })
+    let objOff = node_bridge.newObjWithProto(vm, node_bridge.asIdx(ipVal))
+    let rmObj = node_bridge.pushTempRoot(vm, node_bridge.valObj(objOff))
+
+    let liveFn = node_bridge.tempRootAt(vm, rmFn)
+    let liveArgs = node_bridge.tempRootAt(vm, rmArgs)
+    let liveObj = node_bridge.tempRootAt(vm, rmObj)
+
+    var outId = 0
+    var outSlot = 0
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 { return }
+        let fnH = slot[0].allocHandle(liveFn)
+        let argsH = if node_bridge.isObj(liveArgs) { slot[0].allocHandle(liveArgs) } else { -1 }
+        let objH = slot[0].allocHandle(liveObj)
+        let id = slot[0].nextImmediateId
+        slot[0].nextImmediateId += 1
+        let entry = node_env.ImmediateEntry{
+            alive: true, cancelled: false, hasRef: true,
+            id: id, fnHandle: fnH, argsHandle: argsH, objHandle: objH
+        }
+        var iSlot = 0
+        if len(slot[0].immediateFree) > 0 {
+            iSlot = pop(mut &slot[0].immediateFree)
+            slot[0].immediates[iSlot] = entry
+        } else {
+            iSlot = len(slot[0].immediates)
+            append(mut &slot[0].immediates, entry)
+        }
+        slot[0].refImmediates += 1
+        append(mut &slot[0].immediateQ, iSlot)
+        outId = id
+        outSlot = iSlot
+    })
+
+    let liveObjOff = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmObj))
+    node_bridge.defineHiddenProp(vm, liveObjOff, "__immSlot", node_bridge.valInt(i32(outSlot)))
+    node_bridge.defineHiddenProp(vm, liveObjOff, "__immId", node_bridge.valInt(i32(outId)))
+    let out = node_bridge.tempRootAt(vm, rmObj)
+    node_bridge.popTempRootsTo(vm, rmFn)
+    return out
+}
+
+pub fn enqueueNextTick(vm: mut &node_bridge.Vm, fnVal: node_bridge.JsVal, extraArgs: &[node_bridge.JsVal]) {
+    let rmFn = node_bridge.pushTempRoot(vm, fnVal)
+    var argsArrVal = node_bridge.JS_UNDEF
+    if len(extraArgs) > 0 {
+        let arrOff = node_bridge.newArray(vm, len(extraArgs))
+        let rmA = node_bridge.pushTempRoot(vm, node_bridge.valObj(arrOff))
+        let liveA = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmA))
+        for i in 0..len(extraArgs) { node_bridge.arrPush(vm, liveA, extraArgs[i]) }
+        argsArrVal = node_bridge.tempRootAt(vm, rmA)
+        node_bridge.popTempRootsTo(vm, rmA)
+    }
+    let liveFn = node_bridge.tempRootAt(vm, rmFn)
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 { return }
+        let fnH = slot[0].allocHandle(liveFn)
+        let argsH = if node_bridge.isObj(argsArrVal) { slot[0].allocHandle(argsArrVal) } else { -1 }
+        append(mut &slot[0].nextTickQ, node_env.NextTickEntry{fnHandle: fnH, argsHandle: argsH})
+    })
+    node_bridge.popTempRootsTo(vm, rmFn)
+}
+
+pub fn cancelTimerByArg(vm: mut &node_bridge.Vm, arg: node_bridge.JsVal) {
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 { return }
+        let s = lookupTimerSlot(&slot[0], arg, vm)
+        if s >= 0 && !slot[0].timers[s].cancelled {
+            slot[0].timers[s].cancelled = true
+            if slot[0].timers[s].hasRef {
+                slot[0].refTimers -= 1
+                slot[0].timers[s].hasRef = false
+            }
+        }
+    })
+}
+
+pub fn cancelImmediateByArg(vm: mut &node_bridge.Vm, arg: node_bridge.JsVal) {
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 { return }
+        let s = lookupImmediateSlot(&slot[0], arg, vm)
+        if s >= 0 && !slot[0].immediates[s].cancelled {
+            slot[0].immediates[s].cancelled = true
+            if slot[0].immediates[s].hasRef {
+                slot[0].refImmediates -= 1
+                slot[0].immediates[s].hasRef = false
+            }
+        }
+    })
+}
+
+pub fn dispatchLoop(vm: mut &node_bridge.Vm, hostId: int, thisVal: node_bridge.JsVal, args: &[node_bridge.JsVal]): node_bridge.JsVal {
+    if hostId == node_env.NHF_SET_TIMEOUT || hostId == node_env.NHF_SET_INTERVAL {
+        if len(args) == 0 || !node_bridge.isCallable(vm, args[0]) {
+            return node_bridge.throwTypeErr(vm, "The \"callback\" argument must be of type function")
+        }
+        let delay = if len(args) >= 2 && !node_bridge.isUndef(args[1]) { node_bridge.toNumber(vm, args[1]) } else { 0.0f }
+        var extra: []node_bridge.JsVal = []
+        if len(args) > 2 {
+            for i in 2..len(args) { append(mut &extra, args[i]) }
+        }
+        return scheduleTimer(vm, args[0], delay, &extra, hostId == node_env.NHF_SET_INTERVAL)
+    }
+    if hostId == node_env.NHF_CLEAR_TIMEOUT || hostId == node_env.NHF_CLEAR_INTERVAL {
+        if len(args) >= 1 { cancelTimerByArg(vm, args[0]) }
+        return node_bridge.JS_UNDEF
+    }
+    if hostId == node_env.NHF_SET_IMMEDIATE {
+        if len(args) == 0 || !node_bridge.isCallable(vm, args[0]) {
+            return node_bridge.throwTypeErr(vm, "The \"callback\" argument must be of type function")
+        }
+        var extra: []node_bridge.JsVal = []
+        if len(args) > 1 {
+            for i in 1..len(args) { append(mut &extra, args[i]) }
+        }
+        return scheduleImmediate(vm, args[0], &extra)
+    }
+    if hostId == node_env.NHF_CLEAR_IMMEDIATE {
+        if len(args) >= 1 { cancelImmediateByArg(vm, args[0]) }
+        return node_bridge.JS_UNDEF
+    }
+    if hostId == node_env.NHF_NEXT_TICK {
+        if len(args) == 0 || !node_bridge.isCallable(vm, args[0]) {
+            return node_bridge.throwTypeErr(vm, "The \"callback\" argument must be of type function")
+        }
+        var extra: []node_bridge.JsVal = []
+        if len(args) > 1 {
+            for i in 1..len(args) { append(mut &extra, args[i]) }
+        }
+        enqueueNextTick(vm, args[0], &extra)
+        return node_bridge.JS_UNDEF
+    }
+    if hostId == node_env.NHF_QUEUE_MICROTASK {
+        if len(args) == 0 || !node_bridge.isCallable(vm, args[0]) {
+            return node_bridge.throwTypeErr(vm, "The \"callback\" argument must be of type function")
+        }
+        node_bridge.enqueueMicrotask(vm, args[0])
+        return node_bridge.JS_UNDEF
+    }
+    if hostId == node_env.NHF_TIMER_REF {
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            let s = lookupTimerSlot(&slot[0], thisVal, vm)
+            if s >= 0 && !slot[0].timers[s].cancelled && !slot[0].timers[s].hasRef {
+                slot[0].timers[s].hasRef = true
+                slot[0].refTimers += 1
+            }
+        })
+        return thisVal
+    }
+    if hostId == node_env.NHF_TIMER_UNREF {
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            let s = lookupTimerSlot(&slot[0], thisVal, vm)
+            if s >= 0 && slot[0].timers[s].hasRef {
+                slot[0].timers[s].hasRef = false
+                slot[0].refTimers -= 1
+            }
+        })
+        return thisVal
+    }
+    if hostId == node_env.NHF_TIMER_HAS_REF {
+        var hr = false
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            let s = lookupTimerSlot(&slot[0], thisVal, vm)
+            if s >= 0 { hr = slot[0].timers[s].hasRef && !slot[0].timers[s].cancelled }
+        })
+        return node_bridge.valBool(hr)
+    }
+    if hostId == node_env.NHF_TIMER_REFRESH {
+        let now = node_bridge.monoNs()
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            let s = lookupTimerSlot(&slot[0], thisVal, vm)
+            if s >= 0 && !slot[0].timers[s].cancelled {
+                let seq = slot[0].nextTimerSeq
+                slot[0].nextTimerSeq += 1
+                let due = now + slot[0].timers[s].delayNs
+                slot[0].timers[s].seq = seq
+                slot[0].timers[s].dueNs = due
+                heapPush(mut &slot[0].timerHeap, node_env.TimerHeapItem{dueNs: due, seq: seq, slot: s})
+            }
+        })
+        return thisVal
+    }
+    if hostId == node_env.NHF_TIMER_TO_PRIM {
+        var id = 0
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            let s = lookupTimerSlot(&slot[0], thisVal, vm)
+            if s >= 0 { id = slot[0].timers[s].id }
+        })
+        return node_bridge.valInt(i32(id))
+    }
+    if hostId == node_env.NHF_IMM_REF {
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            let s = lookupImmediateSlot(&slot[0], thisVal, vm)
+            if s >= 0 && !slot[0].immediates[s].cancelled && !slot[0].immediates[s].hasRef {
+                slot[0].immediates[s].hasRef = true
+                slot[0].refImmediates += 1
+            }
+        })
+        return thisVal
+    }
+    if hostId == node_env.NHF_IMM_UNREF {
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            let s = lookupImmediateSlot(&slot[0], thisVal, vm)
+            if s >= 0 && slot[0].immediates[s].hasRef {
+                slot[0].immediates[s].hasRef = false
+                slot[0].refImmediates -= 1
+            }
+        })
+        return thisVal
+    }
+    if hostId == node_env.NHF_IMM_HAS_REF {
+        var hr = false
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            let s = lookupImmediateSlot(&slot[0], thisVal, vm)
+            if s >= 0 { hr = slot[0].immediates[s].hasRef && !slot[0].immediates[s].cancelled }
+        })
+        return node_bridge.valBool(hr)
+    }
+    if hostId == node_env.NHF_IMM_TO_PRIM {
+        var id = 0
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            let s = lookupImmediateSlot(&slot[0], thisVal, vm)
+            if s >= 0 { id = slot[0].immediates[s].id }
+        })
+        return node_bridge.valInt(i32(id))
+    }
+    return node_bridge.JS_UNDEF
+}
+
+// ---------------------------------------------------------------- Event Loop Driver
+
+fn envIsExiting(): bool {
+    var ex = false
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { ex = slot[0].exiting }
+    })
+    return ex
+}
+
+pub fn emitProcessEvent(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit, evName: &str, arg: node_bridge.JsVal): bool {
+    var procVal = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { procVal = slot[0].processObjVal }
+    })
+    if !node_bridge.isObj(procVal) { return false }
+    let rmP = node_bridge.pushTempRoot(vm, procVal)
+    let rmArg = node_bridge.pushTempRoot(vm, arg)
+    let emitSym = node_bridge.internProp(vm, "emit")
+    let emitFn = node_bridge.getProp(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmP)), emitSym)
+    var handled = false
+    if node_bridge.isCallable(vm, emitFn) {
+        let evStr = node_bridge.newStr(vm, evName)
+        let callArgs: []node_bridge.JsVal = [evStr, node_bridge.tempRootAt(vm, rmArg)]
+        let prevQ = vm.quotaExceeded
+        node_bridge.setQuotaExceeded(vm, false)
+        node_bridge.clearExc(vm)
+        match node_bridge.callFn(vm, useJit, jit, emitFn, node_bridge.tempRootAt(vm, rmP), &callArgs) {
+            Ok(rv) { handled = node_bridge.isBool(rv) && node_bridge.asBool(rv) }
+            Err(_) {}
+        }
+        node_bridge.setQuotaExceeded(vm, prevQ)
+    }
+    node_bridge.popTempRootsTo(vm, rmP)
+    return handled
+}
+
+pub fn handleUncaughtError(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit, errMsg: &str): Result[bool, str] {
+    if envIsExiting() { return Ok(true) }
+    var already = false
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { already = slot[0].uncaughtInProgress }
+    })
+    if already { return Err(errMsg.clone()) }
+
+    var procVal = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { procVal = slot[0].processObjVal }
+    })
+    if !node_bridge.isObj(procVal) { return Err(errMsg.clone()) }
+
+    let lcSym = node_bridge.internProp(vm, "listenerCount")
+    let lcFn = node_bridge.getProp(vm, node_bridge.asIdx(procVal), lcSym)
+    var count = 0
+    if node_bridge.isCallable(vm, lcFn) {
+        let evV = node_bridge.newStr(vm, "uncaughtException")
+        let lcArgs: []node_bridge.JsVal = [evV]
+        let savedExc = node_bridge.excVal(vm)
+        let rmExc = node_bridge.pushTempRoot(vm, savedExc)
+        node_bridge.clearExc(vm)
+        match node_bridge.callFn(vm, useJit, jit, lcFn, procVal, &lcArgs) {
+            Ok(cv) {
+                if node_bridge.isNumber(cv) { count = int(node_bridge.toI32(vm, cv)) }
+            }
+            Err(_) {}
+        }
+        if count > 0 {
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) > 0 { slot[0].uncaughtInProgress = true }
+            })
+            let evArg = if node_bridge.tempRootAt(vm, rmExc) != node_bridge.JS_UNDEF {
+                node_bridge.tempRootAt(vm, rmExc)
+            } else {
+                node_bridge.makeError(vm, "Error", errMsg)
+            }
+            let _h = emitProcessEvent(vm, useJit, jit, "uncaughtException", evArg)
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) > 0 { slot[0].uncaughtInProgress = false }
+            })
+            node_bridge.popTempRootsTo(vm, rmExc)
+            return Ok(true)
+        }
+        node_bridge.popTempRootsTo(vm, rmExc)
+    }
+    return Err(errMsg.clone())
+}
+
+fn invokeEntry(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit, fnVal: node_bridge.JsVal, argsArr: node_bridge.JsVal): Result[bool, str] {
+    var callArgs: []node_bridge.JsVal = []
+    if node_bridge.isArray(vm, argsArr) {
+        let ao = node_bridge.asIdx(argsArr)
+        let n = node_bridge.arrLen(vm, ao)
+        for i in 0..n { append(mut &callArgs, node_bridge.arrGet(vm, ao, i)) }
+    }
+    node_bridge.clearExc(vm)
+    match node_bridge.callFn(vm, useJit, jit, fnVal, node_bridge.JS_UNDEF, &callArgs) {
+        Ok(_) {
+            if envIsExiting() { return Ok(true) }
+            return Ok(true)
+        }
+        Err(msg) {
+            if envIsExiting() { return Ok(true) }
+            return handleUncaughtError(vm, useJit, jit, &msg)
+        }
+    }
+}
+
+fn drainNextTicksAndMicrotasks(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit): Result[bool, str] {
+    while true {
+        if envIsExiting() { return Ok(true) }
+        var hasTick = false
+        var fnV = node_bridge.JS_UNDEF
+        var argsV = node_bridge.JS_UNDEF
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            if slot[0].nextTickHead < len(slot[0].nextTickQ) {
+                let ent = slot[0].nextTickQ[slot[0].nextTickHead]
+                slot[0].nextTickHead += 1
+                fnV = slot[0].getHandle(ent.fnHandle)
+                argsV = if ent.argsHandle >= 0 { slot[0].getHandle(ent.argsHandle) } else { node_bridge.JS_UNDEF }
+                slot[0].freeHandle(ent.fnHandle)
+                if ent.argsHandle >= 0 { slot[0].freeHandle(ent.argsHandle) }
+                hasTick = true
+                if slot[0].nextTickHead >= len(slot[0].nextTickQ) {
+                    slot[0].nextTickQ = []
+                    slot[0].nextTickHead = 0
+                }
+            }
+        })
+        if hasTick {
+            match invokeEntry(vm, useJit, jit, fnV, argsV) {
+                Ok(_) {}
+                Err(e) { return Err(e) }
+            }
+            continue
+        }
+        if node_bridge.hasMicrotasks(vm) {
+            match node_bridge.drainMicrotasks(vm, useJit, jit) {
+                Ok(_) {}
+                Err(msg) {
+                    if envIsExiting() { return Ok(true) }
+                    match handleUncaughtError(vm, useJit, jit, &msg) {
+                        Ok(_) {}
+                        Err(e) { return Err(e) }
+                    }
+                }
+            }
+            continue
+        }
+        break
+    }
+    return Ok(true)
+}
+
+fn hasReadyWork(vm: &node_bridge.Vm, nowNs: int): bool {
+    var ready = node_bridge.hasMicrotasks(vm)
+    if ready { return true }
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 { return }
+        if slot[0].nextTickHead < len(slot[0].nextTickQ) { ready = true; return }
+        if slot[0].immediateHead < len(slot[0].immediateQ) { ready = true; return }
+        if slot[0].closeHead < len(slot[0].closeQ) { ready = true; return }
+        if len(slot[0].pendingIo) > 0 { ready = true; return }
+        if len(slot[0].timerHeap) > 0 && slot[0].timerHeap[0].dueNs <= nowNs { ready = true; return }
+    })
+    return ready
+}
+
+fn earliestRefTimerDue(nowNs: int): int {
+    var best = -1
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 { return }
+        let _now = nowNs
+        for i in 0..len(slot[0].timers) {
+            let te = slot[0].timers[i]
+            if te.alive && !te.cancelled && te.hasRef {
+                if best < 0 || te.dueNs < best { best = te.dueNs }
+            }
+        }
+    })
+    return best
+}
+
+fn currentRefCount(): int {
+    var r = 0
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 {
+            r = slot[0].refTimers + slot[0].refImmediates + slot[0].refIoHandles
+        }
+    })
+    return r
+}
+
+pub fn emitExitOnce(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit) {
+    var shouldEmit = false
+    var code = 0
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 && !slot[0].exitEmitted {
+            slot[0].exitEmitted = true
+            shouldEmit = true
+            code = slot[0].exitCode
+        }
+    })
+    if shouldEmit {
+        let _h = emitProcessEvent(vm, useJit, jit, "exit", node_bridge.valInt(i32(code)))
+    }
+}
+
+pub fn runEventLoop(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit): Result[bool, str] {
+    var firstErr = ""
+    var hasErr = false
+    task.scope(fn(sc: mut &task.Scope) {
+        let _sc = sc
+        var beforeExitEmitted = false
+        while true {
+            if envIsExiting() { break }
+
+            // 1. Drain nextTick + microtasks
+            match drainNextTicksAndMicrotasks(vm, useJit, jit) {
+                Ok(_) {}
+                Err(e) { firstErr = e; hasErr = true; break }
+            }
+            if envIsExiting() { break }
+
+            // 2. Timers phase (all timers due <= nowNs)
+            let now = node_bridge.monoNs()
+            while true {
+                if envIsExiting() { break }
+                var fireSlot = -1
+                var fnV = node_bridge.JS_UNDEF
+                var argsV = node_bridge.JS_UNDEF
+                node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                    if len(slot) == 0 { return }
+                    while len(slot[0].timerHeap) > 0 && slot[0].timerHeap[0].dueNs <= now {
+                        let item = heapPop(mut &slot[0].timerHeap)
+                        if item.slot < 0 || item.slot >= len(slot[0].timers) { continue }
+                        let te = slot[0].timers[item.slot]
+                        if !te.alive || te.cancelled {
+                            freeTimerEntry(mut &slot[0], item.slot)
+                            continue
+                        }
+                        if te.seq != item.seq { continue } // stale heap entry after refresh()
+                        fireSlot = item.slot
+                        fnV = slot[0].getHandle(te.fnHandle)
+                        argsV = if te.argsHandle >= 0 { slot[0].getHandle(te.argsHandle) } else { node_bridge.JS_UNDEF }
+                        if te.isInterval {
+                            let newSeq = slot[0].nextTimerSeq
+                            slot[0].nextTimerSeq += 1
+                            let newDue = now + te.delayNs
+                            slot[0].timers[item.slot].seq = newSeq
+                            slot[0].timers[item.slot].dueNs = newDue
+                            heapPush(mut &slot[0].timerHeap, node_env.TimerHeapItem{dueNs: newDue, seq: newSeq, slot: item.slot})
+                        } else {
+                            freeTimerEntry(mut &slot[0], item.slot)
+                        }
+                        break
+                    }
+                })
+                if fireSlot < 0 { break }
+                beforeExitEmitted = false
+                match invokeEntry(vm, useJit, jit, fnV, argsV) {
+                    Ok(_) {}
+                    Err(e) { firstErr = e; hasErr = true; break }
+                }
+                match drainNextTicksAndMicrotasks(vm, useJit, jit) {
+                    Ok(_) {}
+                    Err(e) { firstErr = e; hasErr = true; break }
+                }
+            }
+            if hasErr || envIsExiting() { break }
+
+            // 3. Async I/O completions hook (Phases 3 & 4 push into env.pendingIo)
+            while true {
+                var hasIo = false
+                var ioFn = node_bridge.JS_UNDEF
+                var ioArg = node_bridge.JS_UNDEF
+                node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                    if len(slot) == 0 || len(slot[0].pendingIo) == 0 { return }
+                    let c = slot[0].pendingIo[0]
+                    var rest: []node_env.IoCompletion = []
+                    for k in 1..len(slot[0].pendingIo) { append(mut &rest, slot[0].pendingIo[k]) }
+                    slot[0].pendingIo = rest
+                    if c.fnHandle >= 0 {
+                        ioFn = slot[0].getHandle(c.fnHandle)
+                        slot[0].freeHandle(c.fnHandle)
+                    }
+                    if c.argHandle >= 0 {
+                        ioArg = slot[0].getHandle(c.argHandle)
+                        slot[0].freeHandle(c.argHandle)
+                    }
+                    hasIo = node_bridge.isCallable(vm, ioFn)
+                })
+                if !hasIo { break }
+                beforeExitEmitted = false
+                var ioArgs: []node_bridge.JsVal = []
+                if ioArg != node_bridge.JS_UNDEF { append(mut &ioArgs, ioArg) }
+                node_bridge.clearExc(vm)
+                match node_bridge.callFn(vm, useJit, jit, ioFn, node_bridge.JS_UNDEF, &ioArgs) {
+                    Ok(_) {}
+                    Err(msg) {
+                        if !envIsExiting() {
+                            match handleUncaughtError(vm, useJit, jit, &msg) {
+                                Ok(_) {}
+                                Err(e) { firstErr = e; hasErr = true; break }
+                            }
+                        }
+                    }
+                }
+                match drainNextTicksAndMicrotasks(vm, useJit, jit) {
+                    Ok(_) {}
+                    Err(e) { firstErr = e; hasErr = true; break }
+                }
+            }
+            if hasErr || envIsExiting() { break }
+
+            // 4. Check phase (setImmediate): capture batch end so newly queued immediates run next turn
+            var immBatchEnd = 0
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) > 0 { immBatchEnd = len(slot[0].immediateQ) }
+            })
+            while true {
+                if envIsExiting() { break }
+                var fireImm = false
+                var fnV = node_bridge.JS_UNDEF
+                var argsV = node_bridge.JS_UNDEF
+                node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                    if len(slot) == 0 { return }
+                    while slot[0].immediateHead < immBatchEnd && slot[0].immediateHead < len(slot[0].immediateQ) {
+                        let iSlot = slot[0].immediateQ[slot[0].immediateHead]
+                        slot[0].immediateHead += 1
+                        if iSlot < 0 || iSlot >= len(slot[0].immediates) { continue }
+                        let ie = slot[0].immediates[iSlot]
+                        if !ie.alive || ie.cancelled {
+                            freeImmediateEntry(mut &slot[0], iSlot)
+                            continue
+                        }
+                        fnV = slot[0].getHandle(ie.fnHandle)
+                        argsV = if ie.argsHandle >= 0 { slot[0].getHandle(ie.argsHandle) } else { node_bridge.JS_UNDEF }
+                        freeImmediateEntry(mut &slot[0], iSlot)
+                        fireImm = true
+                        break
+                    }
+                    if slot[0].immediateHead >= len(slot[0].immediateQ) {
+                        slot[0].immediateQ = []
+                        slot[0].immediateHead = 0
+                    }
+                })
+                if !fireImm { break }
+                beforeExitEmitted = false
+                match invokeEntry(vm, useJit, jit, fnV, argsV) {
+                    Ok(_) {}
+                    Err(e) { firstErr = e; hasErr = true; break }
+                }
+                match drainNextTicksAndMicrotasks(vm, useJit, jit) {
+                    Ok(_) {}
+                    Err(e) { firstErr = e; hasErr = true; break }
+                }
+            }
+            if hasErr || envIsExiting() { break }
+
+            // 5. Close callbacks phase
+            while true {
+                if envIsExiting() { break }
+                var hasClose = false
+                var fnV = node_bridge.JS_UNDEF
+                var argsV = node_bridge.JS_UNDEF
+                node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                    if len(slot) == 0 { return }
+                    if slot[0].closeHead < len(slot[0].closeQ) {
+                        let ce = slot[0].closeQ[slot[0].closeHead]
+                        slot[0].closeHead += 1
+                        fnV = slot[0].getHandle(ce.fnHandle)
+                        argsV = if ce.argsHandle >= 0 { slot[0].getHandle(ce.argsHandle) } else { node_bridge.JS_UNDEF }
+                        slot[0].freeHandle(ce.fnHandle)
+                        if ce.argsHandle >= 0 { slot[0].freeHandle(ce.argsHandle) }
+                        hasClose = true
+                        if slot[0].closeHead >= len(slot[0].closeQ) {
+                            slot[0].closeQ = []
+                            slot[0].closeHead = 0
+                        }
+                    }
+                })
+                if !hasClose { break }
+                beforeExitEmitted = false
+                match invokeEntry(vm, useJit, jit, fnV, argsV) {
+                    Ok(_) {}
+                    Err(e) { firstErr = e; hasErr = true; break }
+                }
+                match drainNextTicksAndMicrotasks(vm, useJit, jit) {
+                    Ok(_) {}
+                    Err(e) { firstErr = e; hasErr = true; break }
+                }
+            }
+            if hasErr || envIsExiting() { break }
+
+            // 6. Park / Exit check
+            let checkNow = node_bridge.monoNs()
+            if hasReadyWork(vm, checkNow) { continue }
+
+            let refs = currentRefCount()
+            if refs == 0 {
+                if !beforeExitEmitted {
+                    beforeExitEmitted = true
+                    var code = 0
+                    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                        if len(slot) > 0 { code = slot[0].exitCode }
+                    })
+                    let _h = emitProcessEvent(vm, useJit, jit, "beforeExit", node_bridge.valInt(i32(code)))
+                    if envIsExiting() { break }
+                    if hasReadyWork(vm, node_bridge.monoNs()) || currentRefCount() > 0 {
+                        continue
+                    }
+                }
+                break
+            }
+
+            let due = earliestRefTimerDue(checkNow)
+            if due < 0 {
+                // Only ref'd I/O handles remain; wait briefly via cooperative sleep.
+                let _r = task.sleep(1)
+            } else {
+                let waitNs = due - checkNow
+                if waitNs >= 1000000 {
+                    let waitMs = waitNs / 1000000
+                    let sleepFor = if waitMs > 50 { 50 } else { waitMs }
+                    let _r = task.sleep(sleepFor)
+                } else {
+                    let _r = task.yield()
+                }
+            }
+        }
+    })
+    if hasErr { return Err(firstErr) }
+    emitExitOnce(vm, useJit, jit)
+    return Ok(true)
+}
+
+pub fn installTimersModule(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    let g = node_bridge.globalOff(vm)
+    let ns = node_bridge.newOldPlainObj(vm)
+    let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(ns))
+    let names: []str = ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "clearImmediate"]
+    for i in 0..len(names) {
+        let sym = node_bridge.internProp(vm, &names[i])
+        let v = node_bridge.getProp(vm, g, sym)
+        node_bridge.setProp(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), sym, v)
+    }
+    let out = node_bridge.tempRootAt(vm, rm)
+    node_bridge.popTempRootsTo(vm, rm)
+    return out
+}

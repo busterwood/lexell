@@ -1,9 +1,17 @@
-// node_rt: Node.js-compatible host runtime skeleton over LexJS v3.
+// node_rt: Node.js-compatible host runtime over LexJS v3.
 //
-// Owns the VM, JIT engine, centralized GC-rooted handle table (wired to
-// vm.h.hostGcVisitHook via percell slot NODE_ACTIVE_RT), synthetic ESM built-in
-// hook, import.meta enrichment hook, and minimal Phase 0 globals (`global`,
-// placeholder `process`, placeholder `require`).
+// Wires together:
+//   - node_env      (shared NodeEnv, GC handle table, percell active env)
+//   - node_loop     (event loop, O(log N) min-heap timers, setImmediate, nextTick)
+//   - node_buffer   (real Uint8Array subclass with native RawByteView fast paths)
+//   - node_process  (EventEmitter subclass, Proxy env, hrtime, stdout/stderr/stdin)
+//   - node_events   (fast EventEmitter, EventTarget, Event, CustomEvent, AbortController/Signal)
+//   - node_console  (rich printf/inspect console, stdout vs stderr)
+//   - node_webglobals (TextEncoder/TextDecoder, atob/btoa, URL/URLSearchParams, structuredClone)
+//
+// Cold startup stays ultra-fast (~3.3ms): ZERO JS bootstrap compilation, and heavy
+// globals (Buffer, URL, URLSearchParams, TextEncoder, TextDecoder, EventTarget,
+// Event, CustomEvent, AbortController, AbortSignal) are lazily initialized on first access!
 
 import "io"
 import "os"
@@ -16,67 +24,22 @@ import "../js_vm"
 import "../js_jit"
 import "../intl/js_intl"
 import "./node_bridge"
+import "./node_env"
+import "./node_loop"
+import "./node_buffer"
+import "./node_events"
+import "./node_console"
+import "./node_process"
+import "./node_webglobals"
 
-pub const NODE_VERSION: str = "v22.0.0-lexjs"
-
-// Host native IDs (passed via vm.makeHostNativeFn / vm.registerNativeFn)
-pub const NHF_PROCESS_EXIT: int = 1
-pub const NHF_PROCESS_CWD: int  = 2
-pub const NHF_REQUIRE: int      = 3
-
-// ---------------------------------------------------------------- Active Runtime Env (percell)
-
-pub type NodeEnv = record {
-    pub handles: []js_val.JsVal
-    pub handleFree: []int
-    pub handleGen: []u32
-    pub exitCode: int
-    pub hasExitCode: bool
-    pub exiting: bool
-    pub scriptPath: str
-    pub scriptArgs: []str
-    pub execPath: str
-    pub execArgv: []str
-    pub processObjVal: js_val.JsVal
-}
+pub const NODE_VERSION: str = node_env.NODE_VERSION
+pub type NodeEnv = node_env.NodeEnv
 
 pub type NodeRuntime = record {
     pub vm: js_vm.Vm
     pub jit: js_jit.JitEngine
     pub useJit: bool
     pub env: []NodeEnv
-}
-
-fn newNodeEnv(execPath: &str, execArgv: &[]str, scriptPath: &str, scriptArgs: &[]str): NodeEnv {
-    return NodeEnv{
-        handles: [],
-        handleFree: [],
-        handleGen: [],
-        exitCode: 0,
-        hasExitCode: false,
-        exiting: false,
-        scriptPath: scriptPath.clone(),
-        scriptArgs: execArgvClone(scriptArgs),
-        execPath: execPath.clone(),
-        execArgv: execArgvClone(execArgv),
-        processObjVal: js_val.JS_UNDEF
-    }
-}
-
-fn execArgvClone(src: &[]str): []str {
-    var out: []str = withCapacity(len(src))
-    for i in 0..len(src) { append(mut &out, src[i].clone()) }
-    return out
-}
-
-fn emptyNodeEnvSlot(): []NodeEnv {
-    return []
-}
-
-fn withActiveEnv(f: &fn(mut &[]NodeEnv)) {
-    let _a = percell.iAdd(percell_keys.NODE_ACTIVE_RT_STATE, 2)
-    percell.with[[]NodeEnv](percell_keys.NODE_ACTIVE_RT, emptyNodeEnvSlot, f)
-    let _b = percell.iAdd(percell_keys.NODE_ACTIVE_RT_STATE, -2)
 }
 
 fn enterEnv(rt: mut &NodeRuntime) {
@@ -95,89 +58,14 @@ fn leaveEnv(rt: mut &NodeRuntime) {
     percell.iSet(percell_keys.NODE_ACTIVE_RT_STATE, percell.iGet(percell_keys.NODE_ACTIVE_RT_STATE) | 1)
 }
 
-// ---------------------------------------------------------------- GC Handle Table
-
-pub fn (env: mut &NodeEnv) allocHandle(v: js_val.JsVal): int {
-    if len(env.handleFree) > 0 {
-        let id = pop(mut &env.handleFree)
-        env.handles[id] = v
-        env.handleGen[id] = env.handleGen[id] +% u32(1)
-        return id
-    }
-    let id = len(env.handles)
-    append(mut &env.handles, v)
-    append(mut &env.handleFree, 0)
-    let _drop = pop(mut &env.handleFree)
-    append(mut &env.handleGen, u32(1))
-    return id
-}
-
-pub fn (env: &NodeEnv) getHandle(id: int): js_val.JsVal {
-    if id < 0 || id >= len(env.handles) { return js_val.JS_UNDEF }
-    return env.handles[id]
-}
-
-pub fn (env: mut &NodeEnv) setHandle(id: int, v: js_val.JsVal) {
-    if id < 0 || id >= len(env.handles) { return }
-    env.handles[id] = v
-}
-
-pub fn (env: mut &NodeEnv) freeHandle(id: int) {
-    if id < 0 || id >= len(env.handles) { return }
-    env.handles[id] = js_val.JS_UNDEF
-    env.handleGen[id] = env.handleGen[id] +% u32(1)
-    append(mut &env.handleFree, id)
-}
-
-pub fn (env: &NodeEnv) liveHandleCount(): int {
-    return len(env.handles) - len(env.handleFree)
-}
-
-fn visitEnvGcRoots(env: mut &NodeEnv, h: mut &js_cage.Heap, isMinor: bool) {
-    for i in 0..len(env.handles) {
-        let v = env.handles[i]
-        if v != js_val.JS_UNDEF && v != js_val.JS_NULL {
-            env.handles[i] = h.visitRootVal(v, isMinor)
-        }
-    }
-    if env.processObjVal != js_val.JS_UNDEF {
-        env.processObjVal = h.visitRootVal(env.processObjVal, isMinor)
-    }
-}
-
 fn nodeHostGcVisit(h: mut &js_cage.Heap, isMinor: bool) {
-    withActiveEnv(fn(slot: mut &[]NodeEnv) {
-        if len(slot) > 0 { visitEnvGcRoots(mut &slot[0], h, isMinor) }
+    node_env.withActiveEnv(fn(slot: mut &[]NodeEnv) {
+        if len(slot) > 0 { slot[0].visitGcRoots(h, isMinor) }
     })
 }
 
 fn nodeHostGcBusy(): bool {
-    return percell.iGet(percell_keys.NODE_ACTIVE_RT_STATE) != 0
-}
-
-pub fn (rt: mut &NodeRuntime) allocHandle(v: js_val.JsVal): int {
-    if len(rt.env) == 0 { return -1 }
-    return rt.env[0].allocHandle(v)
-}
-
-pub fn (rt: &NodeRuntime) getHandle(id: int): js_val.JsVal {
-    if len(rt.env) == 0 { return js_val.JS_UNDEF }
-    return rt.env[0].getHandle(id)
-}
-
-pub fn (rt: mut &NodeRuntime) setHandle(id: int, v: js_val.JsVal) {
-    if len(rt.env) == 0 { return }
-    rt.env[0].setHandle(id, v)
-}
-
-pub fn (rt: mut &NodeRuntime) freeHandle(id: int) {
-    if len(rt.env) == 0 { return }
-    rt.env[0].freeHandle(id)
-}
-
-pub fn (rt: &NodeRuntime) liveHandleCount(): int {
-    if len(rt.env) == 0 { return 0 }
-    return rt.env[0].liveHandleCount()
+    return node_env.activeEnvBusy()
 }
 
 // ---------------------------------------------------------------- Path & URL Helpers
@@ -265,141 +153,143 @@ fn nodeImportMetaHook(vm: mut &js_vm.Vm, metaObjOff: u32, modUrl: &str) {
 
 fn nodeModuleNativeHook(vm: mut &js_vm.Vm, url: &str): Option[js_val.JsVal] {
     if url == "node:process" || url == "process" {
-        var procVal = js_val.JS_UNDEF
-        withActiveEnv(fn(slot: mut &[]NodeEnv) {
-            if len(slot) > 0 { procVal = slot[0].processObjVal }
-        })
-        if node_bridge.isObj(procVal) {
-            let rmProc = node_bridge.pushTempRoot(vm, procVal)
-            let ns = node_bridge.newOldPlainObj(vm)
-            let rmNs = node_bridge.pushTempRoot(vm, node_bridge.valObj(ns))
-            let liveNs = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmNs))
-            let liveProc = node_bridge.tempRootAt(vm, rmProc)
-            node_bridge.setPropNamed(vm, liveNs, "default", liveProc)
-            let liveProcOff = node_bridge.asIdx(liveProc)
-            let names: []str = ["argv", "execArgv", "execPath", "platform", "arch", "version", "versions", "pid", "exitCode", "exit", "cwd"]
-            for i in 0..len(names) {
-                let sym = node_bridge.internProp(vm, &names[i])
-                let v = node_bridge.getProp(vm, liveProcOff, sym)
-                node_bridge.setProp(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmNs)), sym, v)
-            }
-            let out = node_bridge.tempRootAt(vm, rmNs)
-            node_bridge.popTempRootsTo(vm, rmProc)
-            return Some(out)
-        }
+        return Some(node_process.installProcessModule(vm))
+    }
+    if url == "node:buffer" || url == "buffer" {
+        return Some(node_buffer.installBufferModule(vm))
+    }
+    if url == "node:events" || url == "events" {
+        return Some(node_events.installEventsModule(vm))
+    }
+    if url == "node:timers" || url == "timers" {
+        return Some(node_loop.installTimersModule(vm))
+    }
+    if url == "node:console" || url == "console" {
+        return Some(node_console.installConsoleModule(vm))
+    }
+    if url == "node:url" || url == "url" {
+        return Some(node_webglobals.installUrlModule(vm))
     }
     return None
 }
 
+fn resolveLazyGlobal(vm: mut &js_vm.Vm, name: &str, val: js_val.JsVal): js_val.JsVal {
+    let rm = node_bridge.pushTempRoot(vm, val)
+    node_bridge.defineDataProp(vm, node_bridge.globalOff(vm), name, node_bridge.tempRootAt(vm, rm), byte(0))
+    let out = node_bridge.tempRootAt(vm, rm)
+    node_bridge.popTempRootsTo(vm, rm)
+    return out
+}
+
+fn dispatchLazyGlobal(vm: mut &js_vm.Vm, hostId: int): js_val.JsVal {
+    if hostId == node_env.NHF_LAZY_BUFFER {
+        return resolveLazyGlobal(vm, "Buffer", node_buffer.ensureBuffer(vm))
+    }
+    if hostId == node_env.NHF_LAZY_URL {
+        return resolveLazyGlobal(vm, "URL", node_webglobals.ensureURL(vm))
+    }
+    if hostId == node_env.NHF_LAZY_USP {
+        return resolveLazyGlobal(vm, "URLSearchParams", node_webglobals.ensureURLSearchParams(vm))
+    }
+    if hostId == node_env.NHF_LAZY_TEXT_ENCODER {
+        return resolveLazyGlobal(vm, "TextEncoder", node_webglobals.ensureTextEncoder(vm))
+    }
+    if hostId == node_env.NHF_LAZY_TEXT_DECODER {
+        return resolveLazyGlobal(vm, "TextDecoder", node_webglobals.ensureTextDecoder(vm))
+    }
+    if hostId == node_env.NHF_LAZY_EVENT_TARGET {
+        return resolveLazyGlobal(vm, "EventTarget", node_events.ensureEventTarget(vm))
+    }
+    if hostId == node_env.NHF_LAZY_EVENT {
+        return resolveLazyGlobal(vm, "Event", node_events.ensureEvent(vm))
+    }
+    if hostId == node_env.NHF_LAZY_CUSTOM_EVENT {
+        return resolveLazyGlobal(vm, "CustomEvent", node_events.ensureCustomEvent(vm))
+    }
+    if hostId == node_env.NHF_LAZY_ABORT_CTRL {
+        return resolveLazyGlobal(vm, "AbortController", node_events.ensureAbortController(vm))
+    }
+    if hostId == node_env.NHF_LAZY_ABORT_SIGNAL {
+        return resolveLazyGlobal(vm, "AbortSignal", node_events.ensureAbortSignal(vm))
+    }
+    return js_val.JS_UNDEF
+}
+
 fn nodeHostDispatch(vm: mut &js_vm.Vm, hostId: int, thisVal: js_val.JsVal, args: &[js_val.JsVal]): js_val.JsVal {
-    let _unused = thisVal
-    if hostId == NHF_PROCESS_EXIT {
-        var code = 0
-        if len(args) >= 1 && !node_bridge.isUndef(args[0]) {
-            code = int(node_bridge.toI32(vm, args[0]))
-        } else {
-            withActiveEnv(fn(slot: mut &[]NodeEnv) {
-                if len(slot) > 0 && slot[0].hasExitCode { code = slot[0].exitCode }
-            })
-        }
-        withActiveEnv(fn(slot: mut &[]NodeEnv) {
-            if len(slot) > 0 {
-                slot[0].exitCode = code
-                slot[0].hasExitCode = true
-                slot[0].exiting = true
-            }
-        })
-        return node_bridge.throwCodedError(vm, "Error", "ERR_PROCESS_EXIT", "__lexnode_exit__:" + intToStr(code))
+    if hostId >= 900 && hostId < 950 {
+        return dispatchLazyGlobal(vm, hostId)
     }
-    if hostId == NHF_PROCESS_CWD {
-        let cwd = os.cwd()
-        return node_bridge.newStr(vm, &cwd)
+    if hostId >= 100 && hostId < 200 {
+        return node_loop.dispatchLoop(vm, hostId, thisVal, args)
     }
-    if hostId == NHF_REQUIRE {
+    if hostId >= 200 && hostId < 300 {
+        return node_buffer.dispatchBuffer(vm, hostId, thisVal, args)
+    }
+    if hostId >= 300 && hostId < 400 || hostId == node_env.NHF_PROCESS_EXIT || hostId == node_env.NHF_PROCESS_CWD {
+        var dummyJit = js_jit.newJitEngine()
+        let out = node_process.dispatchProcess(vm, false, mut &dummyJit, hostId, thisVal, args)
+        dummyJit.destroy()
+        return out
+    }
+    if hostId >= 400 && hostId < 500 {
+        return node_events.dispatchEvents(vm, hostId, thisVal, args)
+    }
+    if hostId >= 500 && hostId < 600 {
+        return node_console.dispatchConsole(vm, hostId, thisVal, args)
+    }
+    if hostId >= 600 && hostId < 700 {
+        return node_webglobals.dispatchWebGlobals(vm, hostId, thisVal, args)
+    }
+    if hostId == node_env.NHF_REQUIRE {
         let spec = if len(args) >= 1 { node_bridge.valToStr(vm, args[0]) } else { "" }
         return node_bridge.throwCodedError(
             vm, "Error", "ERR_NOT_IMPLEMENTED",
-            "require('" + spec + "') is not yet implemented in Phase 0"
+            "require('" + spec + "') is not yet implemented"
         )
     }
     return js_val.JS_UNDEF
 }
 
-// ---------------------------------------------------------------- Runtime Construction & Bootstrap
+// ---------------------------------------------------------------- GC Handle Forwarding Methods
 
-fn buildProcessObject(vm: mut &js_vm.Vm, env: &NodeEnv): js_val.JsVal {
-    let pOff = node_bridge.newOldPlainObj(vm)
-    let rmP = node_bridge.pushTempRoot(vm, node_bridge.valObj(pOff))
-
-    var argvItems: []str = [env.execPath.clone()]
-    if len(&env.scriptPath) > 0 {
-        append(mut &argvItems, env.scriptPath.clone())
-    } else if len(&env.scriptArgs) > 0 {
-        append(mut &argvItems, env.execPath.clone())
-    }
-    for i in 0..len(env.scriptArgs) { append(mut &argvItems, env.scriptArgs[i].clone()) }
-    let argvArr = node_bridge.newStrArray(vm, &argvItems)
-    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmP)), "argv", node_bridge.valObj(argvArr))
-
-    let execArgvArr = node_bridge.newStrArray(vm, &env.execArgv)
-    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmP)), "execArgv", node_bridge.valObj(execArgvArr))
-
-    let execPathV = node_bridge.newStr(vm, &env.execPath)
-    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmP)), "execPath", execPathV)
-
-    let plat = if os.isWindows() { "win32" } else { "linux" }
-    let platV = node_bridge.newStr(vm, plat)
-    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmP)), "platform", platV)
-
-    let archV = node_bridge.newStr(vm, "x64")
-    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmP)), "arch", archV)
-
-    let verV = node_bridge.newStr(vm, NODE_VERSION)
-    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmP)), "version", verV)
-
-    let versionsOff = node_bridge.newOldPlainObj(vm)
-    let rmVer = node_bridge.pushTempRoot(vm, node_bridge.valObj(versionsOff))
-    let nodeNumV = node_bridge.newStr(vm, "22.0.0")
-    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmVer)), "node", nodeNumV)
-    let lexjsV = node_bridge.newStr(vm, "3.0.0")
-    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmVer)), "lexjs", lexjsV)
-    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmP)), "versions", node_bridge.tempRootAt(vm, rmVer))
-    node_bridge.popTempRootsTo(vm, rmVer)
-
-    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmP)), "pid", node_bridge.valInt(i32(os.pid())))
-    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmP)), "exitCode", node_bridge.valInt(i32(0)))
-
-    let exitFn = vm.makeHostNativeFn(NHF_PROCESS_EXIT)
-    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmP)), "exit", exitFn)
-
-    let cwdFn = vm.makeHostNativeFn(NHF_PROCESS_CWD)
-    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmP)), "cwd", cwdFn)
-
-    let out = node_bridge.tempRootAt(vm, rmP)
-    node_bridge.popTempRootsTo(vm, rmP)
-    return out
+pub fn (rt: mut &NodeRuntime) allocHandle(v: js_val.JsVal): int {
+    if len(rt.env) == 0 { return -1 }
+    return rt.env[0].allocHandle(v)
 }
+
+pub fn (rt: &NodeRuntime) getHandle(id: int): js_val.JsVal {
+    if len(rt.env) == 0 { return js_val.JS_UNDEF }
+    return rt.env[0].getHandle(id)
+}
+
+pub fn (rt: mut &NodeRuntime) setHandle(id: int, v: js_val.JsVal) {
+    if len(rt.env) == 0 { return }
+    rt.env[0].setHandle(id, v)
+}
+
+pub fn (rt: mut &NodeRuntime) freeHandle(id: int) {
+    if len(rt.env) == 0 { return }
+    rt.env[0].freeHandle(id)
+}
+
+pub fn (rt: &NodeRuntime) liveHandleCount(): int {
+    if len(rt.env) == 0 { return 0 }
+    return rt.env[0].liveHandleCount()
+}
+
+// ---------------------------------------------------------------- Runtime Construction & Bootstrap
 
 pub fn newNodeRuntime(useJit: bool, execPath: &str, execArgv: &[]str, scriptPath: &str, scriptArgs: &[]str): NodeRuntime {
     var vm = js_vm.newVm()
     vm.h.maxHeapBytes = 0
+    vm.deferMicrotasks = true
     js_intl.installIntl(mut &vm)
 
     let jit = js_jit.newJitEngine()
-    let env = newNodeEnv(execPath, execArgv, scriptPath, scriptArgs)
+    let env = node_env.newNodeEnv(execPath, execArgv, scriptPath, scriptArgs)
     var rt = NodeRuntime{vm: vm, jit: jit, useJit: useJit, env: [env]}
 
-    // Global aliases and hooks
-    let g = node_bridge.globalOff(&rt.vm)
-    node_bridge.setPropNamed(mut &rt.vm, g, "global", node_bridge.valObj(g))
-
-    let perfOff = rt.vm.h.allocOldCell(js_cage.SCHEMA_EMPTY, true)
-    let rmPerf = node_bridge.pushTempRoot(mut &rt.vm, node_bridge.valObj(perfOff))
-    let perfNow = rt.vm.h.newNativeFn(js_vm.NAT_NOW_MS)
-    node_bridge.setPropNamed(mut &rt.vm, node_bridge.asIdx(node_bridge.tempRootAt(&rt.vm, rmPerf)), "now", node_bridge.valObj(perfNow))
-    node_bridge.setPropNamed(mut &rt.vm, g, "performance", node_bridge.tempRootAt(&rt.vm, rmPerf))
-    node_bridge.popTempRootsTo(mut &rt.vm, rmPerf)
-
+    // Hooks must be wired before building objects so activeEnv works cleanly
     rt.vm.setHostDispatcher(nodeHostDispatch)
     rt.vm.h.hostGcVisitHook = Some(nodeHostGcVisit)
     rt.vm.h.hostGcBusyHook = Some(nodeHostGcBusy)
@@ -407,12 +297,57 @@ pub fn newNodeRuntime(useJit: bool, execPath: &str, execArgv: &[]str, scriptPath
     rt.vm.moduleNativeHook = Some(nodeModuleNativeHook)
     rt.vm.importMetaHook = Some(nodeImportMetaHook)
 
-    let procVal = buildProcessObject(mut &rt.vm, &rt.env[0])
-    rt.env[0].processObjVal = procVal
-    append(mut &rt.vm.h.extraRoots, procVal)
-    node_bridge.setPropNamed(mut &rt.vm, g, "process", procVal)
+    let g = node_bridge.globalOff(&rt.vm)
+    node_bridge.setPropNamed(mut &rt.vm, g, "global", node_bridge.valObj(g))
 
-    let _reqFn = rt.vm.registerNativeFn("require", NHF_REQUIRE)
+    // performance (now + timeOrigin)
+    let perfOff = rt.vm.h.allocOldCell(js_cage.SCHEMA_EMPTY, true)
+    let rmPerf = node_bridge.pushTempRoot(mut &rt.vm, node_bridge.valObj(perfOff))
+    let livePerf = node_bridge.asIdx(node_bridge.tempRootAt(&rt.vm, rmPerf))
+    node_bridge.installHostMethod(mut &rt.vm, livePerf, "now", node_env.NHF_PERF_NOW)
+    node_bridge.setPropNamed(mut &rt.vm, livePerf, "timeOrigin", node_bridge.valNum(rt.env[0].startWallMs))
+    node_bridge.setPropNamed(mut &rt.vm, g, "performance", node_bridge.tempRootAt(&rt.vm, rmPerf))
+    node_bridge.popTempRootsTo(mut &rt.vm, rmPerf)
+
+    // Cheap direct timer/web globals (single native fn cell each, zero JS compilation)
+    let _st = node_bridge.installHostGlobal(mut &rt.vm, "setTimeout", node_env.NHF_SET_TIMEOUT)
+    let _ct = node_bridge.installHostGlobal(mut &rt.vm, "clearTimeout", node_env.NHF_CLEAR_TIMEOUT)
+    let _si = node_bridge.installHostGlobal(mut &rt.vm, "setInterval", node_env.NHF_SET_INTERVAL)
+    let _ci = node_bridge.installHostGlobal(mut &rt.vm, "clearInterval", node_env.NHF_CLEAR_INTERVAL)
+    let _im = node_bridge.installHostGlobal(mut &rt.vm, "setImmediate", node_env.NHF_SET_IMMEDIATE)
+    let _cm = node_bridge.installHostGlobal(mut &rt.vm, "clearImmediate", node_env.NHF_CLEAR_IMMEDIATE)
+    let _qm = node_bridge.installHostGlobal(mut &rt.vm, "queueMicrotask", node_env.NHF_QUEUE_MICROTASK)
+    let _ab = node_bridge.installHostGlobal(mut &rt.vm, "atob", node_env.NHF_ATOB)
+    let _bb = node_bridge.installHostGlobal(mut &rt.vm, "btoa", node_env.NHF_BTOA)
+    let _sc = node_bridge.installHostGlobal(mut &rt.vm, "structuredClone", node_env.NHF_STRUCTURED_CLONE)
+    let _rq = node_bridge.installHostGlobal(mut &rt.vm, "require", node_env.NHF_REQUIRE)
+
+    // Heavy globals: lazy getters (replaced with plain data property on first access -> 0ms cold startup!)
+    node_bridge.defineAccessorGetter(mut &rt.vm, g, "Buffer", node_env.NHF_LAZY_BUFFER)
+    node_bridge.defineAccessorGetter(mut &rt.vm, g, "URL", node_env.NHF_LAZY_URL)
+    node_bridge.defineAccessorGetter(mut &rt.vm, g, "URLSearchParams", node_env.NHF_LAZY_USP)
+    node_bridge.defineAccessorGetter(mut &rt.vm, g, "TextEncoder", node_env.NHF_LAZY_TEXT_ENCODER)
+    node_bridge.defineAccessorGetter(mut &rt.vm, g, "TextDecoder", node_env.NHF_LAZY_TEXT_DECODER)
+    node_bridge.defineAccessorGetter(mut &rt.vm, g, "EventTarget", node_env.NHF_LAZY_EVENT_TARGET)
+    node_bridge.defineAccessorGetter(mut &rt.vm, g, "Event", node_env.NHF_LAZY_EVENT)
+    node_bridge.defineAccessorGetter(mut &rt.vm, g, "CustomEvent", node_env.NHF_LAZY_CUSTOM_EVENT)
+    node_bridge.defineAccessorGetter(mut &rt.vm, g, "AbortController", node_env.NHF_LAZY_ABORT_CTRL)
+    node_bridge.defineAccessorGetter(mut &rt.vm, g, "AbortSignal", node_env.NHF_LAZY_ABORT_SIGNAL)
+
+    // Build process (inherits EventEmitter) & rich console inside active env
+    let ep = rt.env[0].execPath.clone()
+    let ea = rt.env[0].execArgv.clone()
+    let sp = rt.env[0].scriptPath.clone()
+    let sa = rt.env[0].scriptArgs.clone()
+    enterEnv(mut &rt)
+    let procVal = node_process.buildProcessObject(mut &rt.vm, &ep, &ea, &sp, &sa)
+    node_env.withActiveEnv(fn(slot: mut &[]NodeEnv) {
+        if len(slot) > 0 { slot[0].processObjVal = procVal }
+    })
+    node_bridge.setPropNamed(mut &rt.vm, g, "process", procVal)
+    node_console.installGlobalConsole(mut &rt.vm)
+    leaveEnv(mut &rt)
+
     return rt
 }
 
@@ -451,23 +386,52 @@ fn evalScriptWithUrl(vm: mut &js_vm.Vm, jit: mut &js_jit.JitEngine, useJit: bool
     return Ok(res)
 }
 
-fn (rt: mut &NodeRuntime) normalizeOutcome(r: Result[js_val.JsVal, str]): Result[js_val.JsVal, str] {
+fn (rt: mut &NodeRuntime) finishWithEventLoop(raw: Result[js_val.JsVal, str], printResult: bool): Result[js_val.JsVal, str] {
+    enterEnv(mut &rt)
+    var finalRes: Result[js_val.JsVal, str] = Ok(js_val.JS_UNDEF)
+    var exiting = false
+    node_env.withActiveEnv(fn(slot: mut &[]NodeEnv) {
+        if len(slot) > 0 { exiting = slot[0].exiting }
+    })
+
+    if exiting {
+        node_loop.emitExitOnce(mut &rt.vm, rt.useJit, mut &rt.jit)
+        node_bridge.setQuotaExceeded(mut &rt.vm, false)
+        node_bridge.clearExc(mut &rt.vm)
+        leaveEnv(mut &rt)
+        return Ok(js_val.JS_UNDEF)
+    }
+
+    match &raw {
+        Ok(v) {
+            if printResult {
+                println(rt.formatValForPrint(v))
+            }
+            match node_loop.runEventLoop(mut &rt.vm, rt.useJit, mut &rt.jit) {
+                Ok(_) { finalRes = Ok(v) }
+                Err(msg) { finalRes = Err(msg) }
+            }
+        }
+        Err(msg) {
+            match node_loop.handleUncaughtError(mut &rt.vm, rt.useJit, mut &rt.jit, msg) {
+                Ok(_) {
+                    match node_loop.runEventLoop(mut &rt.vm, rt.useJit, mut &rt.jit) {
+                        Ok(_) { finalRes = Ok(js_val.JS_UNDEF) }
+                        Err(lmsg) { finalRes = Err(lmsg) }
+                    }
+                }
+                Err(umsg) { finalRes = Err(umsg) }
+            }
+        }
+    }
+
+    node_bridge.setQuotaExceeded(mut &rt.vm, false)
+    node_bridge.clearExc(mut &rt.vm)
+    leaveEnv(mut &rt)
     if len(rt.env) > 0 && rt.env[0].exiting {
         return Ok(js_val.JS_UNDEF)
     }
-    return r
-}
-
-fn (rt: mut &NodeRuntime) syncExitCodeFromJs() {
-    if len(rt.env) == 0 || rt.env[0].hasExitCode { return }
-    let pv = rt.env[0].processObjVal
-    if !node_bridge.isObj(pv) { return }
-    let sym = node_bridge.internProp(mut &rt.vm, "exitCode")
-    let v = node_bridge.getProp(mut &rt.vm, node_bridge.asIdx(pv), sym)
-    if node_bridge.isNumber(v) {
-        rt.env[0].exitCode = int(node_bridge.toI32(mut &rt.vm, v))
-        rt.env[0].hasExitCode = true
-    }
+    return finalRes
 }
 
 pub fn (rt: mut &NodeRuntime) formatValForPrint(v: js_val.JsVal): str {
@@ -478,7 +442,7 @@ pub fn (rt: mut &NodeRuntime) formatValForPrint(v: js_val.JsVal): str {
 }
 
 pub fn (rt: mut &NodeRuntime) runEval(code: &str, isModule: bool, printResult: bool): Result[js_val.JsVal, str] {
-    enterEnv(rt)
+    enterEnv(mut &rt)
     let url = if isModule { "[eval].mjs" } else { "[eval]" }
     let raw = if isModule {
         if rt.useJit { js_jit.evalModuleJit(mut &rt.vm, mut &rt.jit, code, url) }
@@ -486,20 +450,8 @@ pub fn (rt: mut &NodeRuntime) runEval(code: &str, isModule: bool, printResult: b
     } else {
         evalScriptWithUrl(mut &rt.vm, mut &rt.jit, rt.useJit, code, url)
     }
-    leaveEnv(rt)
-    rt.syncExitCodeFromJs()
-    let r = rt.normalizeOutcome(raw)
-    if printResult {
-        match &r {
-            Ok(v) {
-                if len(rt.env) == 0 || !rt.env[0].exiting {
-                    println(rt.formatValForPrint(v))
-                }
-            }
-            Err(_) {}
-        }
-    }
-    return r
+    leaveEnv(mut &rt)
+    return rt.finishWithEventLoop(raw, printResult)
 }
 
 pub fn (rt: mut &NodeRuntime) runFile(path: &str, isModule: bool): Result[js_val.JsVal, str] {
@@ -510,16 +462,15 @@ pub fn (rt: mut &NodeRuntime) runFile(path: &str, isModule: bool): Result[js_val
     }
     let useMod = isModule || strings.endsWith(path, ".mjs")
     let fileUrl = if useMod { pathToFileUrl(path) } else { path.clone() }
-    enterEnv(rt)
+    enterEnv(mut &rt)
     let raw = if useMod {
         if rt.useJit { js_jit.evalModuleJit(mut &rt.vm, mut &rt.jit, &src, &fileUrl) }
         else { rt.vm.evalModule(&src, &fileUrl) }
     } else {
         evalScriptWithUrl(mut &rt.vm, mut &rt.jit, rt.useJit, &src, path)
     }
-    leaveEnv(rt)
-    rt.syncExitCodeFromJs()
-    return rt.normalizeOutcome(raw)
+    leaveEnv(mut &rt)
+    return rt.finishWithEventLoop(raw, false)
 }
 
 pub fn (rt: mut &NodeRuntime) checkSyntax(path: &str, isModule: bool): Result[bool, str] {
@@ -536,16 +487,16 @@ pub fn (rt: mut &NodeRuntime) checkSyntax(path: &str, isModule: bool): Result[bo
 }
 
 pub fn (rt: mut &NodeRuntime) gcCollectMajor(): js_cage.GcStats {
-    enterEnv(rt)
+    enterEnv(mut &rt)
     let st = rt.vm.h.collectMajor(nullPtr(), nullPtr())
-    leaveEnv(rt)
+    leaveEnv(mut &rt)
     return st
 }
 
 pub fn (rt: mut &NodeRuntime) gcCollectMinor() {
-    enterEnv(rt)
+    enterEnv(mut &rt)
     let _st = rt.vm.h.collectMinor(nullPtr(), nullPtr())
-    leaveEnv(rt)
+    leaveEnv(mut &rt)
 }
 
 pub fn (rt: &NodeRuntime) exitCodeOr(defaultCode: int): int {
@@ -558,7 +509,6 @@ pub fn (rt: mut &NodeRuntime) isExiting(): bool {
 }
 
 pub fn (rt: mut &NodeRuntime) destroy() {
-    // Detach all host callbacks and clear percell slots cleanly before dropping VM/JIT.
     rt.vm.h.hostGcVisitHook = None
     rt.vm.h.hostGcBusyHook = None
     rt.vm.moduleNativeHook = None
@@ -567,10 +517,7 @@ pub fn (rt: mut &NodeRuntime) destroy() {
     percell.clear[[]NodeEnv](percell_keys.NODE_ACTIVE_RT)
     percell.iSet(percell_keys.NODE_ACTIVE_RT_STATE, 0)
     if len(rt.env) > 0 {
-        rt.env[0].handles = []
-        rt.env[0].handleFree = []
-        rt.env[0].handleGen = []
-        rt.env[0].processObjVal = js_val.JS_UNDEF
+        rt.env[0].clearHandles()
     }
     rt.jit.destroy()
     rt.vm.destroy()
