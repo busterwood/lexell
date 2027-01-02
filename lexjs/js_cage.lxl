@@ -173,6 +173,12 @@ pub const CAGE_WP_SID_BITS_OFF: u32      = 0x00019200
 const CAGE_WP_SID_BITS_I32_BASE: int     = 0x00019200 >> 2
 // 128 x u64 cached 1-char UTF-8 sym strings for Latin-1 code points 128..255 [0x0001B200..0x0001B600)
 pub const CAGE_LATIN1_STR_OFF: u32       = 0x0001B200
+// Native Tier-1 generator/async resume & suspend handoff slots [0x0001B600..0x0001B618)
+pub const CAGE_GEN_ENTRY_IP_OFF: u32     = 0x0001B600
+pub const CAGE_GEN_RESUME_IP_OFF: u32    = 0x0001B604
+pub const CAGE_GEN_ENTRY_ACC_OFF: u32    = 0x0001B608
+pub const CAGE_GEN_PROTO_DIRTY_OFF: u32  = 0x0001B610
+pub const CAGE_RE_PROTO_DIRTY_OFF: u32   = 0x0001B614
 pub const WP_KIND_SLOT_REP: u64          = 1
 pub const WP_KIND_NOT_NUM: u64           = 2
 pub const WP_KIND_FT_BUCKET: u64         = 3
@@ -350,6 +356,7 @@ pub const SFLAG_FROZEN: u16        = 1024
 pub const SFLAG_INTEGRITY_MASK: u16 = 1792
 pub const SFLAG_F64_CHECKED: u16   = 2048
 pub const SFLAG_HAS_TRANS_OUT: u16 = 4096
+pub const SFLAG_MEGA_PROTOD: u16   = 8192
 
 // String flags
 pub const HSTR_ALIVE: byte         = 1
@@ -531,6 +538,7 @@ pub type Heap = record {
     pub megaTrans: ptr
     pub megaTransAddr: int
     pub megaDirty: bool
+    pub megaPropMethDirty: bool
     // Attributes of the properties that `setProp` adds: none, except while built-ins are being set up.
     pub newPropAttr: byte
     pub megaProtoDirty: bool
@@ -558,6 +566,7 @@ pub type Heap = record {
     pub strTailBase: int
     pub strTailEnd: int
     pub transitions: FastMap[u64, u32]  // ((parentSchema << 32) | symId) -> childSchema
+    pub delTransitions: FastMap[u64, u32] // ((curSchema << 32) | symId) -> post-delete fast schema
     pub constGlobals: FastMap[u32, bool]   // globals declared with `const`: compiled assignments to them throw
     pub foldedGlobalSyms: FastMap[u32, byte] // symbols actually constant-folded by L2 (for exact epoch invalidation!)
     pub protoEpoch: u32
@@ -928,7 +937,7 @@ pub fn newHeap(): Heap {
         megaMethAddr: mmAddr,
         megaTrans: mtTable,
         megaTransAddr: mtAddr,
-        megaDirty: false, newPropAttr: byte(0),
+        megaDirty: false, megaPropMethDirty: false, newPropAttr: byte(0),
         megaProtoDirty: false,
         megaSyms: array(256, u64(0)),
         megaProtoSyms: array(256, u64(0)),
@@ -954,6 +963,7 @@ pub fn newHeap(): Heap {
         strTailBase: 0,
         strTailEnd: 0,
         transitions: newFastMap(),
+        delTransitions: newFastMap(),
         protoEpoch: u32(1),
         abMutEpoch: u32(0),
         arrayProtoIsClean: true,
@@ -1355,13 +1365,34 @@ pub fn (h: mut &Heap) putMegaPropOwn(shapeId: u32, symId: u32, slotIdx: int) {
     h.putMegaPropRaw(shapeId, symId, u64(slotIdx) | (if fastInl { u64(0) } else { u64(1) << 32 }), false)
 }
 
+pub fn (h: mut &Heap) markProtoChainInMega(shapeId: u32, stopAt: u32) {
+    if int(shapeId) >= len(h.schemas) { return }
+    var cur = h.schemas[int(shapeId)].protoOff
+    var d = 0
+    while cur != u32(0) && d < 32 {
+        let csid = h.cellShape(cur)
+        if csid == SCHEMA_DICT {
+            h.markDictInMega(cur)
+        } else if int(csid) < len(h.schemas) {
+            h.schemas[int(csid)].flags |= SFLAG_MEGA_PROTOD
+        }
+        if cur == stopAt { break }
+        cur = h.objProtoOff(cur)
+        d += 1
+    }
+}
+
 pub fn (h: mut &Heap) putMegaPropProto(shapeId: u32, symId: u32, holderOff: u32, hSlot: int) {
     if isNull(h.megaProp) || shapeId == u32(0) || shapeId == SCHEMA_DICT || hSlot < 0 || hSlot >= 65000 { return }
+    h.markProtoChainInMega(shapeId, holderOff)
+    h.megaPropMethDirty = true
     h.putMegaPropRaw(shapeId, symId, (u64(holderOff) << 32) | u64(u32(0x80000000) | u32(hSlot)), true)
 }
 
 pub fn (h: mut &Heap) putMegaPropDictProto(shapeId: u32, symId: u32, holderOff: u32, dIdx: int) {
     if isNull(h.megaProp) || shapeId == u32(0) || shapeId == SCHEMA_DICT || holderOff == u32(0) || dIdx < 0 || dIdx >= 0x3FFFFFFF { return }
+    h.markProtoChainInMega(shapeId, holderOff)
+    h.megaPropMethDirty = true
     h.putMegaPropRaw(shapeId, symId, (u64(holderOff) << 32) | u64(u32(0xC0000000) | u32(dIdx)), true)
 }
 
@@ -1388,13 +1419,17 @@ pub fn (h: &Heap) hasMegaPropMissing(shapeId: u32, symId: u32): bool {
 pub fn (h: mut &Heap) putMegaPropMissing(shapeId: u32, symId: u32) {
     if isNull(h.megaProp) || symId == u32(0) || shapeId == SCHEMA_DICT { return }
     if h.globalOff != u32(0) && shapeId == h.cellShape(h.globalOff) { return }
+    h.markProtoChainInMega(shapeId, u32(0))
+    h.megaPropMethDirty = true
     h.putMegaPropRaw(shapeId, symId, u64(0x80000000), true) // protoBit=1, holderOff=0 => MISSING (JS_UNDEF)
 }
 
 pub fn (h: mut &Heap) putMegaMeth(shapeId: u32, symId: u32, mVal: js_val.JsVal) {
     if isNull(h.megaMeth) || shapeId < FIRST_USER_SCHEMA { return }
     h.markProtoChainIsProto(int(shapeId))
+    h.markProtoChainInMega(shapeId, u32(0))
     h.megaDirty = true
+    h.megaPropMethDirty = true
     h.megaProtoDirty = true
     h.markMegaSym(symId)
     h.markMegaProtoSym(symId)
@@ -1404,10 +1439,23 @@ pub fn (h: mut &Heap) putMegaMeth(shapeId: u32, symId: u32, mVal: js_val.JsVal) 
     pokeU64(h.megaMeth, idx * 2 + 1, mVal)
 }
 
+pub fn (h: mut &Heap) putMegaStrMeth(symId: u32, mVal: js_val.JsVal) {
+    if isNull(h.megaMeth) || symId == u32(0) || h.readU32(CAGE_STR_PROTO_DIRTY_OFF) != u32(0) { return }
+    h.megaDirty = true
+    h.megaPropMethDirty = true
+    h.markMegaSym(symId)
+    let idx = megaCacheIdx(SCHEMA_STRING_OBJ, symId)
+    let key = (u64(symId) << 32) | u64(SCHEMA_STRING_OBJ)
+    pokeU64(h.megaMeth, idx * 2, key)
+    pokeU64(h.megaMeth, idx * 2 + 1, mVal)
+}
+
 // Own-slot entry for prototype schemas (bit 63 = 1 -> low 32 bits = own slot on live receiver/proto RDX).
 pub fn (h: mut &Heap) putMegaMethOwnSlot(shapeId: u32, symId: u32, slotIdx: int) {
     if isNull(h.megaMeth) || shapeId < FIRST_USER_SCHEMA || slotIdx < 0 || slotIdx >= 65000 { return }
+    if int(shapeId) < len(h.schemas) { h.schemas[int(shapeId)].flags |= SFLAG_MEGA_PROTOD }
     h.megaDirty = true
+    h.megaPropMethDirty = true
     h.megaProtoDirty = true
     h.markMegaSym(symId)
     h.markMegaProtoSym(symId)
@@ -1730,10 +1778,21 @@ pub fn (h: mut &Heap) clearEnumCache() {
     if !isNull(h.cage) { h.writeU32(CAGE_FORIN_SHAPE_OFF, js_val.NO_SHAPE) }
 }
 
+pub fn (h: mut &Heap) clearMegaPropMeth(clearEnum: bool) {
+    if clearEnum { h.clearEnumCache() }
+    if !h.megaPropMethDirty && !h.megaProtoDirty { return }
+    h.megaPropMethDirty = false
+    h.megaProtoDirty = false
+    for i in 0..len(h.megaProtoSyms) { h.megaProtoSyms[i] = u64(0) }
+    if !isNull(h.megaProp) { let _z1 = cMemset(h.megaProp, 0, MEGA_CACHE_BYTES) }
+    if !isNull(h.megaMeth) { let _z2 = cMemset(h.megaMeth, 0, MEGA_CACHE_BYTES) }
+}
+
 pub fn (h: mut &Heap) clearMegaCaches() {
     h.clearEnumCache()
     if !h.megaDirty { return }
     h.megaDirty = false
+    h.megaPropMethDirty = false
     h.megaProtoDirty = false
     for i in 0..len(h.megaSyms) { h.megaSyms[i] = u64(0) }
     for i in 0..len(h.megaProtoSyms) { h.megaProtoSyms[i] = u64(0) }
@@ -1763,7 +1822,7 @@ pub fn (h: mut &Heap) cacheFlatStr(v: js_val.JsVal) {
     let slot = if isHeap { id + HSTR_FLAT_HALF } else { id }
     let w0e = peekU64(h.hstrFlat, slot * 2)
     let w1e = peekU64(h.hstrFlat, slot * 2 + 1)
-    if w0e != u64(0) || (w1e != u64(0) && (w1e >> 62) != u64(1)) { return }
+    if w0e != u64(0) || (w1e != u64(0) && (w1e >> 62) != u64(1) && (w1e >> 32) != u64(1)) { return }
     if isHeap && (h.heapStrs[id].flags & (HSTR_SLICE | HSTR_UTF8)) == HSTR_SLICE {
         let pVal = h.heapStrs[id].left
         let off = int(js_val.asInt(h.heapStrs[id].right))
@@ -3694,6 +3753,21 @@ pub fn (h: mut &Heap) byteToUnit(v: js_val.JsVal, s: &str, bytePos: int): int {
     return (c >> 32) + utf16UnitsBetween(s, c & 0xFFFFFFFF, bytePos)
 }
 
+pub fn (h: mut &Heap) strUnitToByte(v: js_val.JsVal, unit: int): int {
+    h.layCrumbsOf(v)
+    let id = int(js_val.hstrId(v))
+    let s: &str = if js_val.hstrIsHeap(v) { &h.heapStrs[id].text } else { &h.symNames[id] }
+    return h.seekUnit(v, s, unit)
+}
+
+pub fn (h: mut &Heap) strByteToUnit(v: js_val.JsVal, bytePos: int): int {
+    h.layCrumbsOf(v)
+    let id = int(js_val.hstrId(v))
+    let s: &str = if js_val.hstrIsHeap(v) { &h.heapStrs[id].text } else { &h.symNames[id] }
+    let c = h.crumbBefore(v, s, bytePos, true)
+    return (c >> 32) + utf16UnitsBetween(s, c & 0xFFFFFFFF, bytePos)
+}
+
 fn (h: mut &Heap) layCrumbsOf(v: js_val.JsVal) {
     let id = int(js_val.hstrId(v))
     let isHeap = js_val.hstrIsHeap(v)
@@ -4092,7 +4166,7 @@ pub fn (h: mut &Heap) strUtf16CodeUnitAt(v: js_val.JsVal, idx: int): int {
     return -1
 }
 
-// ES262 String.prototype.codePointAt(idx) — zero-alloc O(1) for ASCII, inline strings, cached UTF-16LE,
+// ES262 String.prototype.codePointAt(idx) — zero-alloc O(1) for ASCII, inline strings, UTF-16 flat cache,
 // idx==0 astral UTF-8, and cursor-cached / crumb-accelerated / AVX2-skipped UTF-8 scans!
 pub fn (h: mut &Heap) strUtf16CodePointAt(v: js_val.JsVal, idx: int): int {
     if idx < 0 { return -1 }
@@ -4119,14 +4193,17 @@ pub fn (h: mut &Heap) strUtf16CodePointAt(v: js_val.JsVal, idx: int): int {
                 let cuLen = int(w1 & u64(0x3FFFFFFF))
                 if idx >= cuLen { return -1 }
                 let off = int((w1 >> 32) & u64(0x3FFFFFFF)) + idx * 2
-                let cu = cPeekByte(sdP, off) | (cPeekByte(sdP, off + 1) << 8)
-                if cu >= 0xD800 && cu <= 0xDBFF && idx + 1 < cuLen {
-                    let cu2 = cPeekByte(sdP, off + 2) | (cPeekByte(sdP, off + 3) << 8)
-                    if cu2 >= 0xDC00 && cu2 <= 0xDFFF {
-                        return 0x10000 + ((cu - 0xD800) << 10) + (cu2 - 0xDC00)
+                let u0 = cPeekByte(sdP, off) | (cPeekByte(sdP, off + 1) << 8)
+                if u0 >= 0xD800 && u0 <= 0xDBFF && idx + 1 < cuLen {
+                    let u1 = cPeekByte(sdP, off + 2) | (cPeekByte(sdP, off + 3) << 8)
+                    if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                        return 0x10000 + ((u0 - 0xD800) << 10) + (u1 - 0xDC00)
                     }
                 }
-                return cu
+                return u0
+            }
+            if idx == 0 && (w1 >> 32) == u64(1) {
+                return int(w1 & u64(0xFFFFFFFF))
             }
         }
     }
@@ -4166,6 +4243,29 @@ pub fn (h: mut &Heap) strUtf16CodePointAt(v: js_val.JsVal, idx: int): int {
             }
         }
         return cp
+    }
+    if js_val.isHeapStr(v) && !isNull(h.hstrFlat) && !isNull(h.strDataArena) && id >= 0 && id < HSTR_FLAT_HALF {
+        let slot1 = if isHeap { id + HSTR_FLAT_HALF } else { id }
+        let w1pre = peekU64(h.hstrFlat, slot1 * 2 + 1)
+        if w1pre == u64(0) || (w1pre >> 62) == u64(1) || (w1pre >> 32) == u64(1) {
+            h.cacheFlatStr(v)
+        }
+        if peekU64(h.hstrFlat, slot1 * 2) == u64(0) {
+            let w1 = peekU64(h.hstrFlat, slot1 * 2 + 1)
+            if (w1 >> 62) == u64(2) {
+                let cuLen = int(w1 & u64(0x3FFFFFFF))
+                if idx >= cuLen { return -1 }
+                let off = int((w1 >> 32) & u64(0x3FFFFFFF)) + idx * 2
+                let u0 = cPeekByte(h.strDataArena, off) | (cPeekByte(h.strDataArena, off + 1) << 8)
+                if u0 >= 0xD800 && u0 <= 0xDBFF && idx + 1 < cuLen {
+                    let u1 = cPeekByte(h.strDataArena, off + 2) | (cPeekByte(h.strDataArena, off + 3) << 8)
+                    if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                        return 0x10000 + ((u0 - 0xD800) << 10) + (u1 - 0xDC00)
+                    }
+                }
+                return u0
+            }
+        }
     }
     let bl = u32(h.strByteLen(v))
     if h.lastUtf8Val == v && h.lastUtf8ByteLen == bl && h.lastUtf8CuLen >= 0 && idx >= h.lastUtf8CuLen {
@@ -5872,7 +5972,10 @@ pub fn (h: mut &Heap) setPropAttr(objOff: u32, symId: js_val.SymId, attr: byte) 
     let sid = h.cellShape(objOff)
     if sid == SCHEMA_DICT {
         h.writeU64(h.dictKeyAddr(objOff, symId), js_val.valSymStr(symId) | (u64(attr) << 32))
-        if h.dictIsProto(objOff) && h.megaProtoDirty { h.clearMegaCaches() }
+        if h.dictIsProto(objOff) {
+            if ((cur ^ int(attr)) & int(PATTR_READONLY)) != 0 && h.megaProtoDirty { h.clearMegaCaches() }
+            if ((cur ^ int(attr)) & int(PATTR_HIDDEN)) != 0 { h.clearEnumCache() }
+        }
         return
     }
     let slot = h.lookupSchemaSlot(sid, symId)
@@ -5893,7 +5996,7 @@ pub fn (h: mut &Heap) setPropAttr(objOff: u32, symId: js_val.SymId, attr: byte) 
     h.moveToSchema(objOff, sid, ns, keep)
     if (keep & SFLAG_IS_PROTO) != u16(0) {
         h.clearSchemaInitFns()
-        h.clearMegaCaches()
+        if h.megaDirty && h.isSymInMega(symId) { h.clearMegaCaches() }
     }
 }
 
@@ -6380,6 +6483,8 @@ pub fn (h: mut &Heap) transitionToDictEx(objOff: u32, skipProtoEpoch: bool) {
     if (origFlags & SFLAG_NON_EXT) != u16(0) { dFl |= i32(2) }
     if (origFlags & SFLAG_SEALED) != u16(0) { dFl |= i32(4) }
     if (origFlags & SFLAG_FROZEN) != u16(0) { dFl |= i32(8) }
+    let inMegaDict = (origFlags & SFLAG_MEGA_PROTOD) != u16(0)
+    if inMegaDict { dFl |= i32(16) }
     h.writeInlineProp(objOff, 0, js_val.valInt(i32(0)))
     h.writeInlineProp(objOff, 1, if protoOff != u32(0) { js_val.valObj(protoOff) } else { js_val.JS_NULL })
     h.writeInlineProp(objOff, 2, if dFl > i32(1) { js_val.valInt(dFl) } else if isProtoDict { js_val.JS_TRUE } else { js_val.JS_UNDEF })
@@ -6391,12 +6496,15 @@ pub fn (h: mut &Heap) transitionToDictEx(objOff: u32, skipProtoEpoch: bool) {
         h.writeInlineProp(objOff, 5, js_val.JS_UNDEF)
         h.writeInlineProp(objOff, 6, js_val.JS_UNDEF)
     }
+    let savedNewAttr = h.newPropAttr
     for i in 0..len(ord) {
         if vals[i] != js_val.JS_HOLE {
+            h.newPropAttr = h.schemaAttr(sid, i)
             h.dictSet(objOff, ord[i], vals[i])
-            h.setPropAttr(objOff, ord[i], h.schemaAttr(sid, i))
         }
     }
+    h.newPropAttr = savedNewAttr
+    if inMegaDict && !skipProtoEpoch && h.megaProtoDirty { h.clearMegaPropMeth(false) }
 }
 
 // Multiplicative hash for Map/Set keys. Tables index with the low bits, and small integers stored as
@@ -6500,10 +6608,14 @@ pub fn (h: mut &Heap) bumpProtoEpoch() {
 pub fn (h: mut &Heap) setObjProto(objOff: u32, newProtoOff: u32) {
     if objOff == h.objectProtoOff {
         h.writeU32(CAGE_OBJ_PROTO_DIRTY_OFF, u32(1))
+        h.writeU32(CAGE_GEN_PROTO_DIRTY_OFF, u32(1))
+        h.writeU32(CAGE_RE_PROTO_DIRTY_OFF, u32(1))
         h.fireWp(wpKey(WP_KIND_PROTO_DIRTY, u64(0)))
         h.writeU32(CAGE_ARR_PROTO_DIRTY_OFF, u32(1))
         h.fireWp(wpKey(WP_KIND_PROTO_DIRTY, u64(1)))
         h.arrayProtoIsClean = false
+    } else if objOff == h.regexpProtoOff {
+        h.writeU32(CAGE_RE_PROTO_DIRTY_OFF, u32(1))
     }
     let sid = h.cellShape(objOff)
     if sid == SCHEMA_DICT {
@@ -6609,6 +6721,8 @@ fn (h: mut &Heap) markBuiltinProtoDirty(objOff: u32, symId: js_val.SymId, isNewP
     }
     if objOff == h.objectProtoOff {
         h.writeU32(CAGE_OBJ_PROTO_DIRTY_OFF, u32(1))
+        h.writeU32(CAGE_GEN_PROTO_DIRTY_OFF, u32(1))
+        h.writeU32(CAGE_RE_PROTO_DIRTY_OFF, u32(1))
         h.fireWp(wpKey(WP_KIND_PROTO_DIRTY, u64(0)))
         if h.isIndexLikeSym(symId) {
             h.writeU32(CAGE_ARR_PROTO_DIRTY_OFF, u32(1)); h.arrayProtoIsClean = false
@@ -6617,6 +6731,10 @@ fn (h: mut &Heap) markBuiltinProtoDirty(objOff: u32, symId: js_val.SymId, isNewP
         }
     } else if objOff == h.stringProtoOff {
         h.writeU32(CAGE_STR_PROTO_DIRTY_OFF, u32(1))
+    } else if objOff == h.genProtoOff || objOff == h.asyncGenProtoOff {
+        h.writeU32(CAGE_GEN_PROTO_DIRTY_OFF, u32(1))
+    } else if objOff == h.regexpProtoOff {
+        h.writeU32(CAGE_RE_PROTO_DIRTY_OFF, u32(1))
     } else if objOff == h.funcProtoOff {
         h.writeU32(CAGE_FUNC_PROTO_DIRTY_OFF, u32(1))
         let sn = if int(symId) < len(h.symNames) { &h.symNames[int(symId)] } else { "" }
@@ -6648,10 +6766,16 @@ pub fn (h: mut &Heap) setPropRetSlot(objOff: u32, symId: js_val.SymId, val: js_v
     if sid == SCHEMA_DOM_ELEMENT { return -1 }
     if sid == SCHEMA_DICT {
         if h.dictIsProto(objOff) {
-            h.markBuiltinProtoDirty(objOff, symId, false)
-            if len(h.fwdSchemaIds) > 0 { h.clearSchemaInitFns() }
-            if h.megaProtoDirty && h.isSymInMegaProto(symId) { h.clearMegaCaches() }
-            else if len(h.enumCachedSids) > 0 { h.clearEnumCache() }
+            let isNewKey = h.dictKeyAddr(objOff, symId) == u32(0)
+            h.markBuiltinProtoDirty(objOff, symId, isNewKey)
+            if js_val.isAccessor(val) || (isNewKey && (h.newPropAttr & PATTR_READONLY) != byte(0)) {
+                if len(h.fwdSchemaIds) > 0 { h.clearSchemaInitFns() }
+                if h.megaDirty && h.isSymInMega(symId) { h.clearMegaCaches() }
+            } else {
+                if len(h.fwdSchemaIds) > 0 && js_val.isObj(val) { h.clearSchemaInitFns() }
+                if h.dictInMega(objOff) && h.megaProtoDirty && h.isSymInMegaProto(symId) { h.clearMegaPropMeth(isNewKey) }
+                else if isNewKey && len(h.enumCachedSids) > 0 { h.clearEnumCache() }
+            }
         }
         h.dictSet(objOff, symId, val)
         return -1
@@ -6663,11 +6787,11 @@ pub fn (h: mut &Heap) setPropRetSlot(objOff: u32, symId: js_val.SymId, val: js_v
         h.writeObjSlot(objOff, sl, val)
         if js_val.isAccessor(val) && int(sid) < len(h.schemas) {
             h.schemas[int(sid)].flags |= SFLAG_HAS_ACC
-            if h.megaDirty { h.clearMegaCaches() }
+            if h.megaDirty && h.isSymInMega(symId) { h.clearMegaCaches() }
         }
         if isProto && (js_val.isObj(val) || js_val.isAccessor(val)) {
             if len(h.fwdSchemaIds) > 0 { h.clearSchemaInitFns() }
-            if h.megaProtoDirty && h.isSymInMegaProto(symId) { h.clearMegaCaches() }
+            if (h.schemas[int(sid)].flags & SFLAG_MEGA_PROTOD) != u16(0) && h.megaProtoDirty && h.isSymInMegaProto(symId) { h.clearMegaPropMeth(false) }
         }
         return sl
     }
@@ -6707,7 +6831,7 @@ pub fn (h: mut &Heap) setPropRetSlot(objOff: u32, symId: js_val.SymId, val: js_v
         h.writeObjSlot(objOff, newSlot, val)
         if js_val.isAccessor(val) && int(sid) < len(h.schemas) {
             h.schemas[int(sid)].flags |= SFLAG_HAS_ACC
-            if h.megaDirty { h.clearMegaCaches() }
+            if h.megaDirty && h.isSymInMega(symId) { h.clearMegaCaches() }
         }
         if h.megaDirty {
             let idx = megaCacheIdx(sid, symId)
@@ -6741,11 +6865,11 @@ pub fn (h: mut &Heap) setPropRetSlot(objOff: u32, symId: js_val.SymId, val: js_v
     h.writeObjSlot(objOff, newSlot, val)
     if js_val.isAccessor(val) && int(nextSid) < len(h.schemas) {
         h.schemas[int(nextSid)].flags |= SFLAG_HAS_ACC
-        if h.megaDirty { h.clearMegaCaches() }
+        if h.megaDirty && h.isSymInMega(symId) { h.clearMegaCaches() }
     }
     if isProto {
         if len(h.fwdSchemaIds) > 0 { h.clearSchemaInitFns() }
-        if h.megaProtoDirty && h.isSymInMegaProto(symId) { h.clearMegaCaches() }
+        if (h.schemas[int(sid)].flags & SFLAG_MEGA_PROTOD) != u16(0) && h.megaProtoDirty && h.isSymInMegaProto(symId) { h.clearMegaPropMeth(true) }
         else if len(h.enumCachedSids) > 0 { h.clearEnumCache() }
     }
     return newSlot
@@ -6757,10 +6881,68 @@ pub fn (h: mut &Heap) deleteProp(objOff: u32, symId: js_val.SymId): bool {
     let curSid = h.cellShape(objOff)
     if curSid == SCHEMA_DOM_ELEMENT { return true }
     if curSid != SCHEMA_DICT {
-        if h.lookupSchemaSlot(curSid, symId) < 0 { return true }
-        if int(curSid) < len(h.schemas) && (h.schemas[int(curSid)].flags & SFLAG_IS_PROTO) != u16(0) {
+        let slot = h.lookupSchemaSlot(curSid, symId)
+        if slot < 0 { return true }
+        let sFlags = if int(curSid) < len(h.schemas) { h.schemas[int(curSid)].flags } else { SFLAG_NONE }
+        let isProto = (sFlags & SFLAG_IS_PROTO) != u16(0)
+        // Fast-schema delete for non-proto objects <= 32 props (keeps AST nodes on fast schemas instead of SCHEMA_DICT!)
+        if objOff != h.globalOff && curSid >= FIRST_USER_SCHEMA && !isProto &&
+           (sFlags & (SFLAG_HAS_ACC | SFLAG_INTEGRITY_MASK)) == u16(0) {
+            let pc = int(h.schemas[int(curSid)].propCount)
+            if pc <= 32 {
+                let curT = h.schemas[int(curSid)].onlyTransTarget
+                let hadOut = (sFlags & SFLAG_HAS_TRANS_OUT) != u16(0)
+                if curT != u32(0xFFFFFFFF) || !hadOut {
+                    h.schemas[int(curSid)].onlyTransTarget = u32(0xFFFFFFFF)
+                    h.markSchemaTransOut(curSid)
+                }
+                var targetSid = u32(0)
+                if slot == pc - 1 && h.schemas[int(curSid)].parentId != u32(0) {
+                    targetSid = h.schemas[int(curSid)].parentId
+                } else {
+                    let dk = (u64(curSid) << 32) | u64(symId)
+                    match h.delTransitions.get(dk) {
+                        Some(cached) { targetSid = cached }
+                        None {
+                            let ord = h.schemas[int(curSid)].propOrder.clone()
+                            var ns = h.rootSchemaForProto(h.schemas[int(curSid)].protoOff)
+                            for i in 0..len(ord) {
+                                if i != slot { ns = h.transitionSchemaAttr(ns, ord[i], h.schemaAttr(curSid, i)) }
+                            }
+                            h.delTransitions.put(dk, ns)
+                            targetSid = ns
+                        }
+                    }
+                }
+                let icap = h.cellInlineCap(objOff)
+                if pc - 1 >= 4 && icap < 7 && targetSid >= FIRST_USER_SCHEMA {
+                    h.markRootSchemaCap7(targetSid)
+                    h.markSchemaHasCap3(targetSid)
+                }
+                var kept: []js_val.JsVal = withCapacity(pc)
+                for i in 0..pc {
+                    if i != slot { append(mut &kept, h.readObjSlot(objOff, i)) }
+                }
+                h.setCellShape(objOff, targetSid)
+                for i in 0..len(kept) { h.writeObjSlot(objOff, i, kept[i]) }
+                let lastIdx = pc - 1
+                if lastIdx < icap {
+                    h.writeInlineProp(objOff, lastIdx, js_val.JS_UNDEF)
+                } else {
+                    let auxOff = h.cellAuxOff(objOff)
+                    if auxOff != u32(0) {
+                        let ovCap = int(h.readU32(auxOff + u32(4)))
+                        if lastIdx - icap < ovCap {
+                            h.writeU64(auxOff + u32(8 + (lastIdx - icap) * 8), js_val.JS_UNDEF)
+                        }
+                    }
+                }
+                return true
+            }
+        }
+        if isProto {
             if len(h.fwdSchemaIds) > 0 { h.clearSchemaInitFns() }
-            if h.megaProtoDirty && h.isSymInMegaProto(symId) { h.clearMegaCaches() }
+            if (sFlags & SFLAG_MEGA_PROTOD) != u16(0) && h.megaProtoDirty && h.isSymInMegaProto(symId) { h.clearMegaPropMeth(true) }
             else if len(h.enumCachedSids) > 0 { h.clearEnumCache() }
         }
         h.transitionToDict(objOff)
@@ -6773,7 +6955,7 @@ pub fn (h: mut &Heap) deleteProp(objOff: u32, symId: js_val.SymId): bool {
     if prev > 0 { h.writeInlineProp(objOff, 0, js_val.valInt(i32(prev - 1))) }
     if h.dictIsProto(objOff) {
         if len(h.fwdSchemaIds) > 0 { h.clearSchemaInitFns() }
-        if h.megaProtoDirty && h.isSymInMegaProto(symId) { h.clearMegaCaches() }
+        if h.dictInMega(objOff) && h.megaProtoDirty && h.isSymInMegaProto(symId) { h.clearMegaPropMeth(true) }
         else if len(h.enumCachedSids) > 0 { h.clearEnumCache() }
     }
     return true
@@ -6791,6 +6973,60 @@ pub fn (h: mut &Heap) newArray(initCap: int, stackBase: ptr, activeRbx: ptr): u3
         h.setCellAuxOff(off, buf)
     }
     return off
+}
+
+// Fast bulk generator/async register frame snapshot & restore (avoids per-slot arraySet/cardMarkIfOld).
+pub fn (h: mut &Heap) newGenRegsArr(stackBase: ptr, srcSlot: int, nRegs: int): u32 {
+    let off = h.allocCell(SCHEMA_ARRAY, false, nullPtr(), nullPtr())
+    h.writeInlineProp(off, 0, js_val.valInt(i32(nRegs)))
+    h.writeInlineProp(off, 1, js_val.valInt(i32(1))) // HAS_REF
+    h.writeInlineProp(off, 2, js_val.valInt(i32(0)))
+    if nRegs > 0 {
+        let buf = h.allocVarSlice(off, nRegs, js_val.JS_UNDEF)
+        h.setCellAuxOff(off, buf)
+        let cage = h.cage
+        let dstW = int(buf >> 3) + 1
+        for i in 0..nRegs {
+            pokeU64(cage, dstW + i, peekU64(stackBase, srcSlot + i))
+        }
+        if off >= OLD_CELL_BASE || h.gcPhase == GC_MARK {
+            for i in 0..nRegs { h.cardMarkIfOld(off, peekU64(stackBase, srcSlot + i)) }
+        }
+    }
+    return off
+}
+
+pub fn (h: mut &Heap) copyGenRegsToArr(arrOff: u32, stackBase: ptr, srcSlot: int, nRegs: int) {
+    if nRegs <= 0 { return }
+    let buf = h.cellAuxOff(arrOff)
+    if buf == u32(0) || int(h.readU32(buf + u32(4))) < nRegs {
+        for i in 0..nRegs { h.arraySet(arrOff, i, peekU64(stackBase, srcSlot + i)) }
+        return
+    }
+    let cage = h.cage
+    let dstW = int(buf >> 3) + 1
+    for i in 0..nRegs {
+        pokeU64(cage, dstW + i, peekU64(stackBase, srcSlot + i))
+    }
+    h.writeInlineProp(arrOff, 0, js_val.valInt(i32(nRegs)))
+    h.writeInlineProp(arrOff, 1, js_val.valInt(i32(1)))
+    if arrOff >= OLD_CELL_BASE || h.gcPhase == GC_MARK {
+        for i in 0..nRegs { h.cardMarkIfOld(arrOff, peekU64(stackBase, srcSlot + i)) }
+    }
+}
+
+pub fn (h: &Heap) copyArrToGenRegs(arrOff: u32, stackBase: ptr, dstSlot: int, nRegs: int) {
+    if nRegs <= 0 { return }
+    let buf = h.cellAuxOff(arrOff)
+    if buf == u32(0) || int(h.readU32(buf + u32(4))) < nRegs {
+        for i in 0..nRegs { pokeU64(stackBase, dstSlot + i, h.arrayGet(arrOff, i)) }
+        return
+    }
+    let cage = h.cage
+    let srcW = int(buf >> 3) + 1
+    for i in 0..nRegs {
+        pokeU64(stackBase, dstSlot + i, peekU64(cage, srcW + i))
+    }
 }
 
 // GC-free fast path for `arr.splice(start, deleteCount[, i0, i1, i2])` (dense SCHEMA_ARRAY, 0..3 inserted items).
@@ -10357,11 +10593,21 @@ pub fn (h: &Heap) dictIsProto(objOff: u32): bool {
     return (h.dictFlags(objOff) & i32(1)) != i32(0)
 }
 
+pub fn (h: &Heap) dictInMega(objOff: u32): bool {
+    return (h.dictFlags(objOff) & i32(16)) != i32(0)
+}
+
 pub fn (h: mut &Heap) markDictAsProto(objOff: u32) {
     let df = h.dictFlags(objOff)
     if (df & i32(1)) != i32(0) { return }
     let nDf = df | i32(1)
     h.writeInlineProp(objOff, 2, if nDf > i32(1) { js_val.valInt(nDf) } else { js_val.JS_TRUE })
+}
+
+pub fn (h: mut &Heap) markDictInMega(objOff: u32) {
+    let df = h.dictFlags(objOff)
+    if (df & i32(16)) != i32(0) { return }
+    h.writeInlineProp(objOff, 2, js_val.valInt(df | i32(17)))
 }
 
 pub fn (h: &Heap) objIntegrityFlags(objOff: u32): u16 {
