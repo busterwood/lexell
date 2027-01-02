@@ -255,6 +255,7 @@ type Compiler = record {
     lazySnapFnIds: [][]u32
     lazyFrameByFnId: FastMap[u32, LazyScopeFrame]
     reuseFnId: int
+    reuseLazyFlags: byte
     lineStarts: []int
     lastSpreadPos: int
     symUnscopables: u32
@@ -577,7 +578,20 @@ fn buildLineStarts(src: &str): []int {
 fn (c: mut &Compiler) tokenCol(): int {
     let ln = c.tok.line
     if ln == 1 { return c.tok.start + 1 }
-    if len(c.lineStarts) == 0 { c.lineStarts = buildLineStarts(&c.src) }
+    if len(c.lineStarts) == 0 {
+        let sb = strBytes(&c.src)
+        var p = c.tok.start
+        if p > len(sb) { p = len(sb) }
+        var back = 0
+        while p > 0 && back < 4096 {
+            p -= 1
+            if sb[p] == byte('\n') {
+                return c.tok.start - p
+            }
+            back += 1
+        }
+        c.lineStarts = buildLineStarts(&c.src)
+    }
     if ln >= 1 && ln <= len(c.lineStarts) {
         return c.tok.start - c.lineStarts[ln - 1] + 1
     }
@@ -643,13 +657,17 @@ fn ctrlPop(st: mut &CtrlScan): bool {
     return pop(mut &st.stack)
 }
 
-fn spanHash128(sb: &[byte], st: int, ln: int): int {
-    if ln == 1 { return int((u32(2166136261) ^ u32(sb[st])) *% u32(16777619) & u32(127)) }
+fn spanHashMask(sb: &[byte], st: int, ln: int, mask: int): int {
+    if ln == 1 { return int((u32(2166136261) ^ u32(sb[st])) *% u32(16777619) & u32(mask)) }
     var h = u32(2166136261)
     for i in 0..ln {
         h = (h ^ u32(sb[st + i])) *% u32(16777619)
     }
-    return int(h & u32(127))
+    return int(h & u32(mask))
+}
+
+fn spanHash128(sb: &[byte], st: int, ln: int): int {
+    return spanHashMask(sb, st, ln, 127)
 }
 
 fn spanEqStr(sb: &[byte], st: int, ln: int, nm: &str): bool {
@@ -1675,7 +1693,10 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
         let nSlots = f.envSlots
         var fNames: []str = array(nSlots, "")
         var fConsts: []bool = array(nSlots, false)
-        var fHead: []int = array(128, -1)
+        var hSize = 128
+        while hSize < nSlots * 2 && hSize < 16384 { hSize = hSize << 1 }
+        let hMask = hSize - 1
+        var fHead: []int = array(hSize, -1)
         var fPrev: []int = array(nSlots, -1)
         for li in 0..len(f.locals) {
             let lv = &f.locals[li]
@@ -1687,7 +1708,7 @@ fn (c: mut &Compiler) popFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena): 
         for si in 0..nSlots {
             let sn = &fNames[si]
             if len(sn) > 0 {
-                let b = spanHash128(strBytes(sn), 0, len(sn))
+                let b = spanHashMask(strBytes(sn), 0, len(sn), hMask)
                 fPrev[si] = fHead[b]
                 fHead[b] = si
             }
@@ -2519,8 +2540,10 @@ fn (c: mut &Compiler) resolveInParentLazySpan(h: mut &js_cage.Heap, st: int, ln:
             var pi = nFr - 1
             while pi >= 0 {
                 let fr = &c.allLazyScopes[si].frames[pi]
-                if len(fr.nameHead) == 128 {
-                    var idx = fr.nameHead[bucket]
+                let hLen = len(fr.nameHead)
+                if hLen > 0 {
+                    let bkt = if hLen == 128 { bucket } else { spanHashMask(sb, st, ln, hLen - 1) }
+                    var idx = fr.nameHead[bkt]
                     while idx >= 0 {
                         let nm = &fr.names[idx]
                         if len(nm) == ln && strBytes(nm)[0] == b0 && (ln == 1 || spanEqStr(sb, st, ln, nm)) {
@@ -2568,8 +2591,10 @@ fn (c: mut &Compiler) resolveInParentLazyStr(h: mut &js_cage.Heap, name: &str): 
             var pi = nFr - 1
             while pi >= 0 {
                 let fr = &c.allLazyScopes[si].frames[pi]
-                if len(fr.nameHead) == 128 {
-                    var idx = fr.nameHead[bucket]
+                let hLen = len(fr.nameHead)
+                if hLen > 0 {
+                    let bkt = if hLen == 128 { bucket } else { spanHashMask(nb, 0, ln, hLen - 1) }
+                    var idx = fr.nameHead[bkt]
                     while idx >= 0 {
                         let nm = &fr.names[idx]
                         if len(nm) == ln && strBytes(nm)[0] == b0 && (ln == 1 || spanEqStr(nb, 0, ln, nm)) {
@@ -4301,8 +4326,59 @@ fn (c: mut &Compiler) setupFnParamsAndPrescan(specs: &[]ParamSpec, forceEnv: boo
     }
 }
 
-fn (c: &Compiler) canLazySkipFn(): bool {
-    if c.lazySrcIdx < 0 || c.reuseFnId >= 0 || c.tok.kind != TK_LPAREN { return false }
+fn isLazyIdentByte(b: byte): bool {
+    return (b >= byte('a') && b <= byte('z')) ||
+           (b >= byte('A') && b <= byte('Z')) ||
+           (b >= byte('0') && b <= byte('9')) ||
+           b == byte('_') || b == byte('$')
+}
+
+// Conservative byte scan of a lazy-skipped span for keywords/syntax that cannot
+// be safely deferred (super, private #, and for arrows: this/arguments/new).
+fn lazySpanHasForbidden(src: &str, startPos: int, endPos: int, checkThisArgsNew: bool, checkHash: bool): bool {
+    let sb = strBytes(src)
+    let n = len(sb)
+    let hi = if endPos < n { endPos } else { n }
+    var i = if startPos > 0 { startPos } else { 0 }
+    while i < hi {
+        let b = sb[i]
+        if checkHash && b == byte('#') { return true }
+        if b == byte('s') && i + 5 <= hi {
+            if sb[i + 1] == byte('u') && sb[i + 2] == byte('p') && sb[i + 3] == byte('e') && sb[i + 4] == byte('r') {
+                let prevOk = i == 0 || !isLazyIdentByte(sb[i - 1])
+                let nextOk = i + 5 >= n || !isLazyIdentByte(sb[i + 5])
+                if prevOk && nextOk { return true }
+            }
+        } else if checkThisArgsNew {
+            if b == byte('t') && i + 4 <= hi {
+                if sb[i + 1] == byte('h') && sb[i + 2] == byte('i') && sb[i + 3] == byte('s') {
+                    let prevOk = i == 0 || !isLazyIdentByte(sb[i - 1])
+                    let nextOk = i + 4 >= n || !isLazyIdentByte(sb[i + 4])
+                    if prevOk && nextOk { return true }
+                }
+            } else if b == byte('a') && i + 9 <= hi {
+                if sb[i + 1] == byte('r') && sb[i + 2] == byte('g') && sb[i + 3] == byte('u') &&
+                   sb[i + 4] == byte('m') && sb[i + 5] == byte('e') && sb[i + 6] == byte('n') &&
+                   sb[i + 7] == byte('t') && sb[i + 8] == byte('s') {
+                    let prevOk = i == 0 || !isLazyIdentByte(sb[i - 1])
+                    let nextOk = i + 9 >= n || !isLazyIdentByte(sb[i + 9])
+                    if prevOk && nextOk { return true }
+                }
+            } else if b == byte('n') && i + 3 <= hi {
+                if sb[i + 1] == byte('e') && sb[i + 2] == byte('w') {
+                    let prevOk = i == 0 || !isLazyIdentByte(sb[i - 1])
+                    let nextOk = i + 3 >= n || !isLazyIdentByte(sb[i + 3])
+                    if prevOk && nextOk { return true }
+                }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn (c: &Compiler) canLazySkipScope(): bool {
+    if c.lazySrcIdx < 0 || c.reuseFnId >= 0 { return false }
     if c.curFn < 0 || c.curFn > 8 { return false }
     for k in 0..(c.curFn + 1) {
         let f = &c.fns[k]
@@ -4311,9 +4387,47 @@ fn (c: &Compiler) canLazySkipFn(): bool {
             continue
         }
         if f.scopeDepth != 0 || len(f.loopEnvs) > 0 || len(f.withRegs) > 0 { return false }
-        if f.hasDirectEval || f.isGenerator || f.isAsync || len(f.superVarName) > 0 { return false }
+        if f.hasDirectEval || f.isGenerator || len(f.superVarName) > 0 { return false }
     }
     return true
+}
+
+fn (c: &Compiler) canLazySkipFn(): bool {
+    return c.tok.kind == TK_LPAREN && c.canLazySkipScope()
+}
+
+fn (c: mut &Compiler) tryLazySkipMethod(name: &str, isAsync: bool, isClassMethod: bool): Option[u32] {
+    if !c.canLazySkipFn() { return None }
+    let fnLine = c.tok.line
+    let fnCol = c.tokenCol()
+    let lpStart = c.tok.start
+    let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+    let savedErr = c.hasErr
+    let lazyArity = c.skipLazyParamArity()
+    if !c.hasErr && c.tok.kind == TK_LBRACE {
+        let endPosBeforeNext = c.skipLazyBraceEnd()
+        if !c.hasErr && !lazySpanHasForbidden(&c.src, lpStart, endPosBeforeNext, false, isClassMethod) {
+            let scopeIdx = c.registerLazyScope()
+            let id = u32(len(c.outFns))
+            var lhdr = js_bc.makeFunctionHeader(id, name.clone(), js_val.NO_SYM, u16(lazyArity), u16(1 + lazyArity), u16(4 + lazyArity))
+            lhdr.srcLine = fnLine; lhdr.srcCol = fnCol
+            lhdr.isAsync = isAsync
+            lhdr.noPrototype = true
+            lhdr.isClassMethod = isClassMethod
+            lhdr.isStrict = isClassMethod
+            var lf = js_bc.LAZY_F_METHOD
+            if isClassMethod { lf |= js_bc.LAZY_F_CLASS_METHOD }
+            if isAsync { lf |= js_bc.LAZY_F_ASYNC }
+            lhdr.isLazy = true; lhdr.lazySrcIdx = c.lazySrcIdx
+            lhdr.lazyStart = c.lazyBaseOff + lpStart; lhdr.lazyEnd = c.lazyBaseOff + endPosBeforeNext
+            lhdr.lazyScopeIdx = scopeIdx; lhdr.lazyIsDecl = false; lhdr.lazyFlags = lf
+            append(mut &c.outFns, lhdr)
+            return Some(id)
+        }
+    }
+    c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+    if !savedErr { c.hasErr = false; c.err = "" }
+    return None
 }
 
 fn (c: mut &Compiler) skipLazyParamArity(): int {
@@ -4428,8 +4542,8 @@ fn (c: mut &Compiler) finalizeLazySnaps() {
 fn (c: mut &Compiler) parseFunctionBodyEx(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, name: &str, nameSym: u32, isDecl: bool, isGen: bool, isAsync: bool): u32 {
     let fnLine = c.tok.line
     let fnCol = c.tokenCol()
-    // Wave 32 + Real-App Opt 1: Lazy pre-parse regular functions in scripts, eval, CJS modules, ESM modules, and nested scopes!
-    if !isGen && !isAsync && c.canLazySkipFn() {
+    // Wave 32 + Real-App Opt 1/2: Lazy pre-parse regular & async functions in scripts, eval, CJS/ESM modules, and nested scopes!
+    if !isGen && c.canLazySkipFn() {
         let lpStart = c.tok.start
         let lazyArity = c.skipLazyParamArity()
         if c.tok.kind == TK_LBRACE {
@@ -4438,9 +4552,11 @@ fn (c: mut &Compiler) parseFunctionBodyEx(h: mut &js_cage.Heap, icArena: mut &js
             let id = u32(len(c.outFns))
             var lhdr = js_bc.makeFunctionHeader(id, name.clone(), nameSym, u16(lazyArity), u16(1 + lazyArity), u16(4 + lazyArity))
             lhdr.srcLine = fnLine; lhdr.srcCol = fnCol
+            lhdr.isAsync = isAsync
             lhdr.isLazy = true; lhdr.lazySrcIdx = c.lazySrcIdx
             lhdr.lazyStart = c.lazyBaseOff + lpStart; lhdr.lazyEnd = c.lazyBaseOff + endPosBeforeNext
             lhdr.lazyScopeIdx = scopeIdx; lhdr.lazyIsDecl = isDecl
+            lhdr.lazyFlags = if isAsync { js_bc.LAZY_F_ASYNC } else { byte(0) }
             append(mut &c.outFns, lhdr)
             return id
         }
@@ -4454,11 +4570,18 @@ fn (c: mut &Compiler) parseFunctionBodyEx(h: mut &js_cage.Heap, icArena: mut &js
 
     var posCount = 0
     for i in 0..len(specs) { if !specs[i].isRest { posCount += 1 } }
+    let rFlags = c.reuseLazyFlags
+    c.reuseLazyFlags = byte(0)
     let fnId = c.pushFn(name, nameSym, posCount, false)
     c.fns[c.curFn].srcLine = fnLine
     c.fns[c.curFn].srcCol = fnCol
     c.fns[c.curFn].isGenerator = isGen
     c.fns[c.curFn].isAsync = isAsync
+    if (rFlags & js_bc.LAZY_F_METHOD) != byte(0) { c.fns[c.curFn].isMethod = true }
+    if (rFlags & js_bc.LAZY_F_CLASS_METHOD) != byte(0) {
+        c.fns[c.curFn].isClassMethod = true
+        c.fns[c.curFn].isStrict = true
+    }
     if !isDecl { c.fns[c.curFn].isNonHoisted = true }
     if isDecl && !isGen && !isAsync && nameSym != js_val.NO_SYM && len(c.fns) <= 2 && c.fns[0].isScript {
         c.namedFns.put(nameSym, fnId)
@@ -4540,6 +4663,45 @@ fn (c: mut &Compiler) parseArrowFunction(h: mut &js_cage.Heap, icArena: mut &js_
 fn (c: mut &Compiler) parseArrowFunctionEx(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, singleIdent: bool, isAsync: bool) {
     let fnLine = c.tok.line
     let fnCol = c.tokenCol()
+    let wasReused = c.reuseFnId >= 0
+    if !wasReused && c.canLazySkipScope() {
+        let lpStart = c.tok.start
+        let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
+        let savedErr = c.hasErr
+        var lazyArity = 0
+        if singleIdent {
+            lazyArity = 1
+            c.nextTok()
+        } else {
+            lazyArity = c.skipLazyParamArity()
+        }
+        if !c.hasErr && c.tok.kind == TK_ARROW {
+            c.nextTok()
+            if !c.hasErr && c.tok.kind == TK_LBRACE {
+                let bodyStart = c.tok.start
+                let endPosBeforeNext = c.skipLazyBraceEnd()
+                if !c.hasErr && endPosBeforeNext - bodyStart >= 64 && !lazySpanHasForbidden(&c.src, lpStart, endPosBeforeNext, true, false) {
+                    let scopeIdx = c.registerLazyScope()
+                    let id = u32(len(c.outFns))
+                    var lhdr = js_bc.makeFunctionHeader(id, "<arrow>", js_val.NO_SYM, u16(lazyArity), u16(1 + lazyArity), u16(4 + lazyArity))
+                    lhdr.srcLine = fnLine; lhdr.srcCol = fnCol
+                    lhdr.isAsync = isAsync
+                    lhdr.noPrototype = true
+                    var lf = js_bc.LAZY_F_ARROW
+                    if singleIdent { lf |= js_bc.LAZY_F_SINGLE_ARROW }
+                    if isAsync { lf |= js_bc.LAZY_F_ASYNC }
+                    lhdr.isLazy = true; lhdr.lazySrcIdx = c.lazySrcIdx
+                    lhdr.lazyStart = c.lazyBaseOff + lpStart; lhdr.lazyEnd = c.lazyBaseOff + endPosBeforeNext
+                    lhdr.lazyScopeIdx = scopeIdx; lhdr.lazyIsDecl = false; lhdr.lazyFlags = lf
+                    append(mut &c.outFns, lhdr)
+                    let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, c.currentEnvReg(), int(id))
+                    return
+                }
+            }
+        }
+        c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev
+        if !savedErr { c.hasErr = false; c.err = "" }
+    }
     var specs: []ParamSpec = []
     if singleIdent {
         append(mut &specs, ParamSpec{isSimple: true, isRest: false, startPos: c.pos, startLine: c.line, startTok: c.tok, startPrev: c.prevTokKind, nameStart: c.tok.start, nameLen: c.tok.length})
@@ -4591,6 +4753,7 @@ fn (c: mut &Compiler) parseArrowFunctionEx(h: mut &js_cage.Heap, icArena: mut &j
         let _r = c.emitABC(js_bc.OP_RET, 0, 0, 0)
     }
     let _doneId = c.popFn(h, icArena)
+    if wasReused { return }
     let er = c.fns[c.curFn].envReg
     let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, c.currentEnvReg(), int(fnId))
 }
@@ -4767,9 +4930,16 @@ fn (c: mut &Compiler) emitInstFields(h: mut &js_cage.Heap, icArena: mut &js_bc.I
 fn (c: mut &Compiler) emitClassMethodFn(h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, m: ClassMemberSpec, superVar: &str): u32 {
     let sp = c.pos; let sl = c.line; let st = c.tok; let sprev = c.prevTokKind
     c.pos = m.valPos; c.line = m.valLine; c.tok = m.valTok; c.prevTokKind = m.valPrev
+    let mName = (if m.kind == byte(1) { "get " } else if m.kind == byte(2) { "set " } else { "" }) + c.classMemberFnName(m)
+    if m.kind == byte(0) && !m.isGenerator {
+        match c.tryLazySkipMethod(&mName, m.isAsync, true) {
+            Some(lid) { c.pos = sp; c.line = sl; c.tok = st; c.prevTokKind = sprev; return lid }
+            None {}
+        }
+    }
     c.expect(TK_LPAREN, "'('"); let specs = c.scanParamList(); c.expect(TK_RPAREN, "')'"); c.expect(TK_LBRACE, "'{'")
     var posCount = 0; for i in 0..len(specs) { if !specs[i].isRest { posCount += 1 } }
-    let mName = (if m.kind == byte(1) { "get " } else if m.kind == byte(2) { "set " } else { "" }) + c.classMemberFnName(m); let _fnId = c.pushFn(&mName, js_val.NO_SYM, posCount, false)
+    let _fnId = c.pushFn(&mName, js_val.NO_SYM, posCount, false)
     c.fns[c.curFn].superVarName = superVar.clone(); c.fns[c.curFn].isStaticMethod = m.isStatic
     c.fns[c.curFn].isClassMethod = true; c.fns[c.curFn].isMethod = true; c.fns[c.curFn].isStrict = true
     c.fns[c.curFn].isGenerator = m.isGenerator; c.fns[c.curFn].isAsync = m.isAsync
@@ -5215,7 +5385,17 @@ fn (c: mut &Compiler) parsePrimary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcA
                 let _sk = c.emitABC(js_bc.OP_STAR, keyR, 0, 0)
                 let valPc = len(c.fns[c.curFn].code)
                 if c.tok.kind == TK_LPAREN {
-                    let fnId = c.parseFunctionBodyEx(h, icArena, "", js_val.NO_SYM, false, isGenProp, isAsyncProp)
+                    var fnId = u32(0)
+                    var gotLazy = false
+                    if !isGenProp {
+                        match c.tryLazySkipMethod("", isAsyncProp, false) {
+                            Some(lid) { fnId = lid; gotLazy = true }
+                            None {}
+                        }
+                    }
+                    if !gotLazy {
+                        fnId = c.parseFunctionBodyEx(h, icArena, "", js_val.NO_SYM, false, isGenProp, isAsyncProp)
+                    }
                     let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, c.currentEnvReg(), int(fnId))
                 } else {
                     c.expect(TK_COLON, "':'")
@@ -5288,7 +5468,17 @@ fn (c: mut &Compiler) parsePrimary(h: mut &js_cage.Heap, icArena: mut &js_bc.IcA
             // Method shorthand `{ foo(x) { ... } }`, `{ *gen() {} }`, `{ async foo() {} }`
             if c.tok.kind == TK_LPAREN {
                 c.flushDeferredObjLit(mut &objR, mut &newPc, mut &defSyms, mut &defRegs, 0)
-                let fnId = c.parseFunctionBodyEx(h, icArena, &pName, js_val.NO_SYM, false, isGenProp, isAsyncProp)
+                var fnId = u32(0)
+                var gotLazy = false
+                if !isGenProp {
+                    match c.tryLazySkipMethod(&pName, isAsyncProp, false) {
+                        Some(lid) { fnId = lid; gotLazy = true }
+                        None {}
+                    }
+                }
+                if !gotLazy {
+                    fnId = c.parseFunctionBodyEx(h, icArena, &pName, js_val.NO_SYM, false, isGenProp, isAsyncProp)
+                }
                 let er = c.fns[c.curFn].envReg
                 let _mc = c.emitABx(js_bc.OP_MAKE_CLOSURE, c.currentEnvReg(), int(fnId))
                 let sym = h.internSym(&pName)
@@ -7503,7 +7693,7 @@ fn makeCompiler(src: str, h: mut &js_cage.Heap, existing: []js_bc.FunctionHeader
         charTbl: makeCharTbl(),
         optNullJmps: [], popCapSlot: [], popCapEnv: [], popCapParams: [], popCapParamSlots: [], popOldToNew: [], popJmpNewPcs: [], popJmpOldTgts: [], prescanTmplBraces: [], prescanCtrlStack: [],
         fns: [], curFn: -1, outFns: existing,
-        lastClassFnId: -1, lastClassEndPc: -1, namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], assignedIdents: newFastMap(), assignedScanned: false, nextClassId: 0, activeClassId: 0, lazySrcIdx: lazySrcIdx, lazyBaseOff: 0, lazyScopeBase: 0, allLazyScopes: [], parentScopeIdx: -1, newLazyScopes: [], lazySnapFnIds: [], lazyFrameByFnId: newFastMap(), reuseFnId: reuseFnId, isModule: false, liveImpCount: 0, liveImpNs: newFastMap(), liveImpOrig: newFastMap(), liveImpList: [], err: "", hasErr: false, hasAnyConstVal: false, anyIdentEsc: false
+        lastClassFnId: -1, lastClassEndPc: -1, namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], assignedIdents: newFastMap(), assignedScanned: false, nextClassId: 0, activeClassId: 0, lazySrcIdx: lazySrcIdx, lazyBaseOff: 0, lazyScopeBase: 0, allLazyScopes: [], parentScopeIdx: -1, newLazyScopes: [], lazySnapFnIds: [], lazyFrameByFnId: newFastMap(), reuseFnId: reuseFnId, reuseLazyFlags: byte(0), isModule: false, liveImpCount: 0, liveImpNs: newFastMap(), liveImpOrig: newFastMap(), liveImpList: [], err: "", hasErr: false, hasAnyConstVal: false, anyIdentEsc: false
     }
 }
 
@@ -7971,6 +8161,8 @@ fn compileLazyFnRaw(
     let prevSrcUrl = existing[targetFnId].srcUrl.clone(); let prevSrcLine = existing[targetFnId].srcLine; let prevSrcCol = existing[targetFnId].srcCol
     let prevPatchOffs = existing[targetFnId].directCallPatchOffs.clone(); let prevColdAddrs = existing[targetFnId].directCallColdAddrs.clone()
     let prevRegPatchOffs = existing[targetFnId].directRegCallPatchOffs.clone(); let prevRegColdAddrs = existing[targetFnId].directRegCallColdAddrs.clone()
+    let lazyFlags = existing[targetFnId].lazyFlags
+    let lazyIsAsync = (lazyFlags & js_bc.LAZY_F_ASYNC) != byte(0)
     var c = makeCompiler(sliceSrc, h, existing, lazySrcIdx, targetFnId)
     c.lazyBaseOff = lazyBaseOff
     c.allLazyScopes = replace(lazyScopes, [])
@@ -7990,7 +8182,12 @@ fn compileLazyFnRaw(
         }
     }
     c.nextTok()
-    let _newId = c.parseFunctionBodyEx(h, icArena, &fnName, fnSym, lazyIsDecl, false, false)
+    if (lazyFlags & js_bc.LAZY_F_ARROW) != byte(0) {
+        c.parseArrowFunctionEx(h, icArena, (lazyFlags & js_bc.LAZY_F_SINGLE_ARROW) != byte(0), lazyIsAsync)
+    } else {
+        c.reuseLazyFlags = lazyFlags
+        let _newId = c.parseFunctionBodyEx(h, icArena, &fnName, fnSym, lazyIsDecl, false, lazyIsAsync)
+    }
     if c.hasErr {
         let _rs = replace(lazyScopes, replace(mut &c.allLazyScopes, []))
         let _old = replace(outFns, replace(mut &c.outFns, []))
@@ -8004,7 +8201,7 @@ fn compileLazyFnRaw(
     let dst = mut &c.outFns[targetFnId]
     dst.protoObjOff = prevProto; dst.ctorSchemaId = prevCtorSid; dst.srcUrl = prevSrcUrl; dst.srcLine = prevSrcLine; dst.srcCol = prevSrcCol
     dst.directCallPatchOffs = prevPatchOffs; dst.directCallColdAddrs = prevColdAddrs
-    dst.directRegCallPatchOffs = prevRegPatchOffs; dst.directRegCallColdAddrs = prevRegColdAddrs; dst.isLazy = false
+    dst.directRegCallPatchOffs = prevRegPatchOffs; dst.directRegCallColdAddrs = prevRegColdAddrs; dst.isLazy = false; dst.lazyFlags = byte(0)
     let _old = replace(outFns, replace(mut &c.outFns, [])); return Ok(true)
 }
 
