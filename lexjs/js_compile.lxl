@@ -89,7 +89,7 @@ type LoopCtx = record {
 // LValue descriptor for assignments & compound updates
 const LV_NONE: byte = 0; const LV_LOCAL: byte = 1; const LV_UPVAL: byte = 2
 const LV_GLOBAL: byte = 3; const LV_PROP: byte = 4; const LV_THIS_PROP: byte = 5; const LV_ELEM: byte = 6
-const LV_SUPER: byte = 7
+const LV_SUPER: byte = 7; const LV_LIVE_IMPORT: byte = 8
 
 type ClassMemberSpec = value record {
     kind: byte        // 0=method, 1=get, 2=set, 3=field, 4=staticBlock, 5=ctor
@@ -251,6 +251,10 @@ type Compiler = record {
     symUnscopables: u32
     hasAnyConstVal: bool
     anyIdentEsc: bool
+    isModule: bool
+    liveImpCount: int
+    liveImpNs: FastMap[str, str]
+    liveImpOrig: FastMap[str, u32]
     err: str
     hasErr: bool
 }
@@ -2433,6 +2437,10 @@ fn (c: mut &Compiler) resolveIdentSpan(h: mut &js_cage.Heap, st: int, ln: int): 
     let h128 = if c.curFn > 0 || len(c.fns[c.curFn].localHead) > 0 { spanHash128(strBytes(&c.src), st, ln) } else { -1 }
     let li = c.findLocalInSpanH(c.curFn, st, ln, h128)
     if li >= 0 {
+        if c.isModule && c.curFn == 0 && c.fns[0].locals[li].depth == 0 {
+            let nm = c.src[st..(st + ln)].clone()
+            match c.tryLiveImport(h, &nm) { Some(lv) { return lv } None {} }
+        }
         let lv = &c.fns[c.curFn].locals[li]
         if lv.captured && lv.loopEnvIdx < 0 {
             return LVal{kind: LV_UPVAL, reg: 0, slot: lv.envSlot, sym: js_val.NO_SYM, isConst: lv.isConst}
@@ -2442,17 +2450,48 @@ fn (c: mut &Compiler) resolveIdentSpan(h: mut &js_cage.Heap, st: int, ln: int): 
     var fi = c.curFn - 1
     while fi >= 0 {
         let oli = c.findLocalInSpanH(fi, st, ln, h128)
-        if oli >= 0 { return c.captureUpvalFrom(fi, oli) }
+        if oli >= 0 {
+            if c.isModule && fi == 0 && c.fns[0].locals[oli].depth == 0 {
+                let nm = c.src[st..(st + ln)].clone()
+                match c.tryLiveImport(h, &nm) { Some(lv) { return lv } None {} }
+            }
+            return c.captureUpvalFrom(fi, oli)
+        }
         fi -= 1
+    }
+    if c.isModule && c.liveImpCount > 0 {
+        let nm = c.src[st..(st + ln)].clone()
+        match c.tryLiveImport(h, &nm) { Some(lv) { return lv } None {} }
     }
     let sym = h.internSymSpan(&c.src, st, ln)
     return LVal{kind: LV_GLOBAL, reg: 0, slot: 0, sym: sym, isConst: h.constGlobals.has(&sym)}
 }
 
 // Resolve identifier: local -> captured upval -> global
+fn (c: mut &Compiler) tryLiveImport(h: mut &js_cage.Heap, name: &str): Option[LVal] {
+    if !c.isModule { return None }
+    match c.liveImpNs.get(name) {
+        Some(nsVar) {
+            match c.liveImpOrig.get(name) {
+                Some(origSym) {
+                    let nsLv = c.resolveIdent(h, &nsVar)
+                    let encSlot = if nsLv.kind == LV_UPVAL { nsLv.slot | 0x10000 } else { 0 }
+                    return Some(c.attachWithSym(h, LVal{kind: LV_LIVE_IMPORT, reg: nsLv.reg, slot: encSlot, sym: origSym, isConst: true}, name))
+                }
+                None {}
+            }
+        }
+        None {}
+    }
+    return None
+}
+
 fn (c: mut &Compiler) resolveIdent(h: mut &js_cage.Heap, name: &str): LVal {
     let li = c.findLocalIn(c.curFn, name)
     if li >= 0 {
+        if c.isModule && c.curFn == 0 && c.fns[0].locals[li].depth == 0 {
+            match c.tryLiveImport(h, name) { Some(lv) { return lv } None {} }
+        }
         let isCap = c.fns[c.curFn].locals[li].captured
         let eslot = c.fns[c.curFn].locals[li].envSlot
         let lreg = c.fns[c.curFn].locals[li].reg
@@ -2467,9 +2506,15 @@ fn (c: mut &Compiler) resolveIdent(h: mut &js_cage.Heap, name: &str): LVal {
     var fi = c.curFn - 1
     while fi >= 0 {
         let oli = c.findLocalIn(fi, name)
-        if oli >= 0 { return c.attachWithSym(h, c.captureUpvalFrom(fi, oli), name) }
+        if oli >= 0 {
+            if c.isModule && fi == 0 && c.fns[0].locals[oli].depth == 0 {
+                match c.tryLiveImport(h, name) { Some(lv) { return lv } None {} }
+            }
+            return c.attachWithSym(h, c.captureUpvalFrom(fi, oli), name)
+        }
         fi -= 1
     }
+    match c.tryLiveImport(h, name) { Some(lv) { return lv } None {} }
     let sym = h.internSym(name)
     return c.attachWithSym(h, LVal{kind: LV_GLOBAL, reg: 0, slot: 0, sym: sym, isConst: h.constGlobals.has(&sym)}, name)
 }
@@ -2702,6 +2747,19 @@ fn (c: mut &Compiler) emitLoadLValDirect(lv: LVal) {
     } else if lv.kind == LV_ELEM {
         let _p0 = c.emitABC(js_bc.OP_LDAR, lv.slot, 0, 0)
         let _p1 = c.emitABC(js_bc.OP_LD_ELEM, lv.reg, 0, 0)
+    } else if lv.kind == LV_LIVE_IMPORT {
+        let rm = c.markRegs()
+        let nr = c.allocReg()
+        if (lv.slot & 0x10000) != 0 {
+            let er = c.fns[c.curFn].envReg
+            let _lu = c.emitABC(js_bc.OP_LD_UPVAL, if er >= 0 { er } else { 255 }, lv.reg, lv.slot & 0xFFFF)
+        } else {
+            let _ll = c.emitABC(js_bc.OP_LDAR, lv.reg, 0, 0)
+        }
+        let _sn = c.emitABC(js_bc.OP_STAR, nr, 0, 0)
+        let ic = c.addIc(lv.sym, js_bc.IC_FLAG_OWN)
+        let _lp = c.emitABx(js_bc.OP_LD_PROP_IC, nr, ic)
+        c.freeRegs(rm)
     }
 }
 
@@ -2800,7 +2858,26 @@ fn isCtrlKeywordBefore(src: &str, sb: &[byte], tbl: &[256]byte, lparenPos: int):
 
 fn slashCanBeRegexAt(src: &str, sb: &[byte], tbl: &[256]byte, slashPos: int): bool {
     var p = slashPos - 1
-    while p >= 0 && (tbl[int(sb[p])] == byte(2) || sb[p] == byte('\n')) { p -= 1 }
+    while true {
+        while p >= 0 && (tbl[int(sb[p])] == byte(2) || sb[p] == byte('\n')) { p -= 1 }
+        if p < 0 { return true }
+        // Skip full-line `// ...` comments so quotes/parens inside comments never fool regex detection
+        var lineStart = p
+        while lineStart > 0 && sb[lineStart - 1] != byte('\n') { lineStart -= 1 }
+        var ws = lineStart
+        while ws <= p && tbl[int(sb[ws])] == byte(2) { ws += 1 }
+        if ws + 1 <= p && sb[ws] == byte('/') && sb[ws + 1] == byte('/') {
+            p = lineStart - 1
+            continue
+        }
+        // Skip `/* ... */` block comments immediately before the slash
+        if sb[p] == byte('/') && p > 0 && sb[p - 1] == byte('*') {
+            p -= 2
+            while p > 0 && !(sb[p - 1] == byte('/') && sb[p] == byte('*')) { p -= 1 }
+            if p > 0 { p -= 2; continue }
+        }
+        break
+    }
     if p < 0 { return true }
     let c = sb[p]
     if c == byte(')') {
@@ -3476,7 +3553,14 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
         if k == TK_ARROW {
             hasInnerFn = true
             c.nextTok()
-            if c.tok.kind == TK_LBRACE { c.skipNestedFnAndAdvance(mut &hasEval, mut &hasArgs, true) }
+            if c.tok.kind == TK_LBRACE {
+                c.skipNestedFnAndAdvance(mut &hasEval, mut &hasArgs, true)
+                if inVar && varParen == 0 && varBrack == 0 && varBrace == 0 &&
+                   c.tok.kind != TK_COMMA && c.tok.kind != TK_DOT && c.tok.kind != TK_QUESTION &&
+                   c.tok.kind != TK_LPAREN && c.tok.kind != TK_LBRACK {
+                    inVar = false; expectVarName = false
+                }
+            }
             continue
         }
         if k == TK_CLASS {
@@ -3504,7 +3588,12 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
                     c.nextTok()
                 }
             }
-            if c.tok.kind == TK_LBRACE { c.skipNestedFnAndAdvance(mut &hasEval, mut &hasArgs, false) }
+            if c.tok.kind == TK_LBRACE {
+                c.skipNestedFnAndAdvance(mut &hasEval, mut &hasArgs, false)
+                if inVar && canBeDecl && varParen == 0 && varBrack == 0 && varBrace == 0 {
+                    inVar = false; expectVarName = false
+                }
+            }
             continue
         }
         if k == TK_IMPORT && braceDepth == 1 {
@@ -3577,7 +3666,12 @@ fn (c: mut &Compiler) prescanFunctionBody(): PrescanRes {
                 }
                 if c.tok.kind == TK_RPAREN { c.nextTok() }
             }
-            if c.tok.kind == TK_LBRACE { c.skipNestedFnAndAdvance(mut &hasEval, mut &hasArgs, false) }
+            if c.tok.kind == TK_LBRACE {
+                c.skipNestedFnAndAdvance(mut &hasEval, mut &hasArgs, false)
+                if inVar && canBeDecl && varParen == 0 && varBrack == 0 && varBrace == 0 {
+                    inVar = false; expectVarName = false
+                }
+            }
             continue
         }
         if k == TK_IDENT {
@@ -5217,9 +5311,10 @@ fn (c: mut &Compiler) parseSuperExpr(h: mut &js_cage.Heap, icArena: mut &js_bc.I
     if allowCall && c.tok.kind == TK_LPAREN {
         c.fns[c.curFn].hasCalls = true; let rm = c.markRegs()
         let spS = c.pos; let slS = c.line; let stS = c.tok; let sprevS = c.prevTokKind; c.nextTok()
-        var hasSpread = false; var argCount = 0; var pDepth = 0; var bDepth = 0; var cDepth = 0
-        while c.tok.kind != TK_EOF && !(pDepth == 0 && bDepth == 0 && cDepth == 0 && c.tok.kind == TK_RPAREN) {
-            if pDepth == 0 && bDepth == 0 && cDepth == 0 {
+        var hasSpread = false; var argCount = 0; var pDepth = 0; var bDepth = 0; var cDepth = 0; var tmplBraces: []int = []
+        while c.tok.kind != TK_EOF && !(pDepth == 0 && bDepth == 0 && cDepth == 0 && len(tmplBraces) == 0 && c.tok.kind == TK_RPAREN) {
+            if c.stepTmplSkip(mut &tmplBraces, cDepth) { continue }
+            if pDepth == 0 && bDepth == 0 && cDepth == 0 && len(tmplBraces) == 0 {
                 if argCount == 0 { argCount = 1 }
                 if c.tok.kind == TK_SPREAD { hasSpread = true; break }
                 if c.tok.kind == TK_COMMA { argCount += 1 }
@@ -6007,7 +6102,10 @@ fn (c: mut &Compiler) parseAssign(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAr
             let isAsyncGen = c.fns[c.curFn].isAsync
             let _gi = c.emitIntrinsic(js_bc.INTR_GET_ITER, argR, if isAsyncGen { 2 } else { 1 })
             let iterR = c.allocReg()
+            let sentR = c.allocReg()
             let _si = c.emitABC(js_bc.OP_STAR, iterR, 0, 0)
+            let _lu0 = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
+            let _ss0 = c.emitABC(js_bc.OP_STAR, sentR, 0, 0)
             let valR = c.allocReg()
             let resObjR = c.allocReg()
             let loopTop = c.curPc()
@@ -6019,7 +6117,9 @@ fn (c: mut &Compiler) parseAssign(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAr
                 let _unp = c.emitIntrinsic(js_bc.INTR_ITER_NEXT, resObjR, 3)
                 let _sv = c.emitABC(js_bc.OP_STAR, valR, 0, 0)
             } else {
-                let _nx = c.emitIntrinsic(js_bc.INTR_ITER_NEXT, iterR, 1)
+                let _nx = c.emitIntrinsic(js_bc.INTR_ITER_NEXT, iterR, 5)
+                let _sv0 = c.emitABC(js_bc.OP_STAR, resObjR, 0, 0)
+                let _unp = c.emitIntrinsic(js_bc.INTR_ITER_NEXT, resObjR, 3)
                 let _sv = c.emitABC(js_bc.OP_STAR, valR, 0, 0)
             }
             let _lh = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_HOLE), 0, 0)
@@ -6027,13 +6127,10 @@ fn (c: mut &Compiler) parseAssign(h: mut &js_cage.Heap, icArena: mut &js_bc.IcAr
             let exitJ = c.emitAsBx(js_bc.OP_JMP_TRUE, 0, 0)
             let _lv = c.emitABC(js_bc.OP_LDAR, valR, 0, 0)
             let _yd = c.emitABC(js_bc.OP_YIELD, 0, 0, 0)
+            let _ss = c.emitABC(js_bc.OP_STAR, sentR, 0, 0)
             let _bk = c.emitAsBx(js_bc.OP_JMP, 0, loopTop - (c.curPc() + 1))
             c.patchJmp(exitJ, c.curPc())
-            if isAsyncGen {
-                let _fv = c.emitIntrinsic(js_bc.INTR_ITER_NEXT, resObjR, 4)
-            } else {
-                let _lu = c.emitABC(js_bc.OP_LDA_SPEC, int(js_val.SPEC_UNDEF), 0, 0)
-            }
+            let _fv = c.emitIntrinsic(js_bc.INTR_ITER_NEXT, resObjR, 4)
             c.freeRegs(rm)
             return LVal{kind: LV_NONE, reg: 0, slot: 0, sym: js_val.NO_SYM, isConst: false}
         }
@@ -6963,10 +7060,25 @@ fn (c: mut &Compiler) parseStmtLabeled(h: mut &js_cage.Heap, icArena: mut &js_bc
             c.parseStmt(h, icArena); let tryEnd = c.curPc(); let skipCatch = c.emitAsBx(js_bc.OP_JMP, 0, 0)
             if c.tok.kind == TK_CATCH {
                 c.nextTok(); c.enterScope(); var catchReg = 0xFFFF
-                if c.tok.kind == TK_LPAREN { c.nextTok(); if c.tok.kind == TK_IDENT { let cnm = c.tokText(); c.nextTok(); catchReg = c.declareLocal(&cnm) }; c.expect(TK_RPAREN, "')'") }
+                var hasCatchPat = false; var cpPos = 0; var cpLine = 0; var cpTok = c.tok; var cpPrev = c.prevTokKind
+                if c.tok.kind == TK_LPAREN {
+                    c.nextTok()
+                    if c.tok.kind == TK_IDENT { let cnm = c.tokText(); c.nextTok(); catchReg = c.declareLocal(&cnm) }
+                    else if c.tok.kind == TK_LBRACE || c.tok.kind == TK_LBRACK {
+                        hasCatchPat = true; cpPos = c.pos; cpLine = c.line; cpTok = c.tok; cpPrev = c.prevTokKind
+                        catchReg = c.allocReg(); c.skipBalancedPattern()
+                    }
+                    c.expect(TK_RPAREN, "')'")
+                }
                 let handlerPc = c.curPc(); c.fns[fi].lastJmpTarget = handlerPc
                 let er = js_bc.ExceptionRange{startBcPc: u32(tryStart), endBcPc: u32(tryEnd), handlerBcPc: u32(handlerPc), catchReg: u16(catchReg), pad: u16(0)}
                 if catchIdx >= 0 { c.fns[fi].excTable[catchIdx] = er } else { append(mut &c.fns[fi].excTable, er) }
+                if hasCatchPat {
+                    let afP = c.pos; let afL = c.line; let afT = c.tok; let afPr = c.prevTokKind
+                    c.pos = cpPos; c.line = cpLine; c.tok = cpTok; c.prevTokKind = cpPrev
+                    c.emitDestructureFromReg(h, icArena, catchReg, 1)
+                    c.pos = afP; c.line = afL; c.tok = afT; c.prevTokKind = afPr
+                }
                 c.parseStmt(h, icArena); c.leaveScope()
             }
             c.patchJmp(skipCatch, c.curPc()); if c.tok.kind == TK_FINALLY { c.nextTok(); c.parseStmt(h, icArena) }; return
@@ -6981,9 +7093,24 @@ fn (c: mut &Compiler) parseStmtLabeled(h: mut &js_cage.Heap, icArena: mut &js_bc
         let tryStart = c.curPc(); c.parseStmt(h, icArena); let tryEnd = c.curPc(); let skipCatch = c.emitAsBx(js_bc.OP_JMP, 0, 0)
         if c.tok.kind == TK_CATCH {
             c.nextTok(); c.enterScope(); var catchReg = 0xFFFF
-            if c.tok.kind == TK_LPAREN { c.nextTok(); if c.tok.kind == TK_IDENT { let cnm = c.tokText(); c.nextTok(); catchReg = c.declareLocal(&cnm) }; c.expect(TK_RPAREN, "')'") }
+            var hasCatchPat = false; var cpPos = 0; var cpLine = 0; var cpTok = c.tok; var cpPrev = c.prevTokKind
+            if c.tok.kind == TK_LPAREN {
+                c.nextTok()
+                if c.tok.kind == TK_IDENT { let cnm = c.tokText(); c.nextTok(); catchReg = c.declareLocal(&cnm) }
+                else if c.tok.kind == TK_LBRACE || c.tok.kind == TK_LBRACK {
+                    hasCatchPat = true; cpPos = c.pos; cpLine = c.line; cpTok = c.tok; cpPrev = c.prevTokKind
+                    catchReg = c.allocReg(); c.skipBalancedPattern()
+                }
+                c.expect(TK_RPAREN, "')'")
+            }
             let handlerPc = c.curPc(); c.fns[fi].lastJmpTarget = handlerPc
             if catchIdx >= 0 { c.fns[fi].excTable[catchIdx] = js_bc.ExceptionRange{startBcPc: u32(tryStart), endBcPc: u32(tryEnd), handlerBcPc: u32(handlerPc), catchReg: u16(catchReg), pad: u16(0)} }
+            if hasCatchPat {
+                let afP = c.pos; let afL = c.line; let afT = c.tok; let afPr = c.prevTokKind
+                c.pos = cpPos; c.line = cpLine; c.tok = cpTok; c.prevTokKind = cpPrev
+                c.emitDestructureFromReg(h, icArena, catchReg, 1)
+                c.pos = afP; c.line = afL; c.tok = afT; c.prevTokKind = afPr
+            }
             c.parseStmt(h, icArena); c.leaveScope()
         }
         c.patchJmp(skipCatch, c.curPc()); let outerTryEnd = c.curPc(); let normJmp = c.emitAsBx(js_bc.OP_JMP, 0, 0)
@@ -7067,7 +7194,7 @@ fn makeCompiler(src: str, h: mut &js_cage.Heap, existing: []js_bc.FunctionHeader
         charTbl: makeCharTbl(),
         optNullJmps: [], popCapSlot: [], popCapEnv: [], popCapParams: [], popCapParamSlots: [], popOldToNew: [], popJmpNewPcs: [], popJmpOldTgts: [], prescanTmplBraces: [], prescanCtrlStack: [],
         fns: [], curFn: -1, outFns: existing,
-        lastClassFnId: -1, lastClassEndPc: -1, namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], assignedIdents: newFastMap(), assignedScanned: false, nextClassId: 0, activeClassId: 0, lazySrcIdx: lazySrcIdx, reuseFnId: reuseFnId, err: "", hasErr: false, hasAnyConstVal: false, anyIdentEsc: false
+        lastClassFnId: -1, lastClassEndPc: -1, namedFns: newFastMap(), hoistedFns: [], precompiledFnStarts: [], assignedIdents: newFastMap(), assignedScanned: false, nextClassId: 0, activeClassId: 0, lazySrcIdx: lazySrcIdx, reuseFnId: reuseFnId, isModule: false, liveImpCount: 0, liveImpNs: newFastMap(), liveImpOrig: newFastMap(), err: "", hasErr: false, hasAnyConstVal: false, anyIdentEsc: false
     }
 }
 
@@ -7224,19 +7351,39 @@ fn (c: mut &Compiler) parseImportStmt(h: mut &js_cage.Heap, icArena: mut &js_bc.
     let nsR = c.allocReg()
     c.emitImportModSpec(h, &spec)
     let _sn = c.emitABC(js_bc.OP_STAR, nsR, 0, 0)
-    if len(defName) > 0 {
-        let ic = c.addIc(h.internSym("default"), js_bc.IC_FLAG_OWN)
-        let _ld = c.emitABx(js_bc.OP_LD_PROP_IC, nsR, ic)
-        c.bindModuleIdent(h, &defName)
-    }
-    if len(nsName) > 0 {
-        let _ld = c.emitABC(js_bc.OP_LDAR, nsR, 0, 0)
-        c.bindModuleIdent(h, &nsName)
-    }
-    for i in 0..len(impOrig) {
-        let ic = c.addIc(h.internSym(&impOrig[i]), js_bc.IC_FLAG_OWN)
-        let _ld = c.emitABx(js_bc.OP_LD_PROP_IC, nsR, ic)
-        c.bindModuleIdent(h, &impLocal[i])
+    if c.isModule && (len(defName) > 0 || len(impOrig) > 0) {
+        let nsVar = "__lex_mod_" + intToStr(c.liveImpCount)
+        c.liveImpCount += 1
+        let nsLocR = c.declareLocal(&nsVar)
+        let _ldNs = c.emitABC(js_bc.OP_LDAR, nsR, 0, 0)
+        let _stNs = c.emitABC(js_bc.OP_STAR, nsLocR, 0, 0)
+        if len(defName) > 0 {
+            c.liveImpNs.put(defName.clone(), nsVar.clone())
+            c.liveImpOrig.put(defName.clone(), h.internSym("default"))
+        }
+        if len(nsName) > 0 {
+            let _ld = c.emitABC(js_bc.OP_LDAR, nsR, 0, 0)
+            c.bindModuleIdent(h, &nsName)
+        }
+        for i in 0..len(impOrig) {
+            c.liveImpNs.put(impLocal[i].clone(), nsVar.clone())
+            c.liveImpOrig.put(impLocal[i].clone(), h.internSym(&impOrig[i]))
+        }
+    } else {
+        if len(defName) > 0 {
+            let ic = c.addIc(h.internSym("default"), js_bc.IC_FLAG_OWN)
+            let _ld = c.emitABx(js_bc.OP_LD_PROP_IC, nsR, ic)
+            c.bindModuleIdent(h, &defName)
+        }
+        if len(nsName) > 0 {
+            let _ld = c.emitABC(js_bc.OP_LDAR, nsR, 0, 0)
+            c.bindModuleIdent(h, &nsName)
+        }
+        for i in 0..len(impOrig) {
+            let ic = c.addIc(h.internSym(&impOrig[i]), js_bc.IC_FLAG_OWN)
+            let _ld = c.emitABx(js_bc.OP_LD_PROP_IC, nsR, ic)
+            c.bindModuleIdent(h, &impLocal[i])
+        }
     }
     if c.fns[c.curFn].isScript && c.fns[c.curFn].scopeDepth == 0 { c.freeRegs(rm) }
 }
@@ -7521,7 +7668,7 @@ pub fn compileModule(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcAren
 }
 
 fn compileModuleRaw(src: &str, h: mut &js_cage.Heap, icArena: mut &js_bc.IcArena, outFns: mut &[]js_bc.FunctionHeader): Result[CompileOutput, str] {
-    var c = makeCompiler(src.clone(), h, replace(outFns, []), -1, -1); c.nextTok()
+    var c = makeCompiler(src.clone(), h, replace(outFns, []), -1, -1); c.isModule = true; c.nextTok()
     let modId = c.pushFn("<module>", js_val.NO_SYM, 0, false); c.fns[c.curFn].isStrict = true; c.fns[c.curFn].isAsync = true
     let modPs = c.prescanFunctionBody(); if modPs.hasEval { c.fns[c.curFn].hasDirectEval = true }
     if (modPs.hasInnerFn || modPs.hasEval) && c.fns[c.curFn].envReg < 0 { let _er = c.allocEnvReg(); c.fns[c.curFn].needsOwnEnv = true }

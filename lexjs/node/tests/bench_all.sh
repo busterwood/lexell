@@ -60,5 +60,5 @@ echo "[lexnode]"
 "$LEXNODE" lexjs/node/tests/bench_phase4b.mjs
 
 echo ""
-echo "--- 6. Real-World Unmodified npm Apps (tsc, express, marked, acorn) ---"
+echo "--- 6. Real-World Unmodified npm Apps (9 apps, 10 checks) ---"
 ./lexjs/node/tests/real_apps/run_real_apps.sh
