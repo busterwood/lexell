@@ -180,6 +180,7 @@ pub const CAGE_GEN_ENTRY_ACC_OFF: u32    = 0x0001B608
 pub const CAGE_GEN_PROTO_DIRTY_OFF: u32  = 0x0001B610
 pub const CAGE_RE_PROTO_DIRTY_OFF: u32   = 0x0001B614
 pub const CAGE_BOOL_PROTO_DIRTY_OFF: u32 = 0x0001B618
+pub const CAGE_ARR_BAG_ITER_DIRTY_OFF: u32 = 0x0001B61C
 pub const WP_KIND_SLOT_REP: u64          = 1
 pub const WP_KIND_NOT_NUM: u64           = 2
 pub const WP_KIND_FT_BUCKET: u64         = 3
@@ -3882,6 +3883,32 @@ pub fn (h: mut &Heap) strUtf16SliceVal(v: js_val.JsVal, a: int, b: int): js_val.
                         }
                         if allAsc { return (js_val.TAG_ISTR_BASE + (u64(ln) << 48)) | pay }
                     }
+                    if ln == 2 {
+                        let u0 = cPeekByte(sd, base) | (cPeekByte(sd, base + 1) << 8)
+                        let u1 = cPeekByte(sd, base + 2) | (cPeekByte(sd, base + 3) << 8)
+                        if u0 >= 0xD800 && u0 <= 0xDBFF && u1 >= 0xDC00 && u1 <= 0xDFFF {
+                            let cp = 0x10000 + ((u0 - 0xD800) << 10) + (u1 - 0xDC00)
+                            let b4: []byte = [
+                                byte(0xF0 | (cp >> 18)),
+                                byte(0x80 | ((cp >> 12) & 63)),
+                                byte(0x80 | ((cp >> 6) & 63)),
+                                byte(0x80 | (cp & 63)),
+                            ]
+                            let rv = h.allocHeapStrRec(HeapString{
+                                flags: HSTR_ALIVE | HSTR_UTF8, byteLen: u32(4), hash: u32(0), extCap: u32(0),
+                                text: strFromBytes(&b4), left: js_val.JS_UNDEF, right: js_val.JS_UNDEF
+                            })
+                            if js_val.isHeapStr(rv) && js_val.hstrIsHeap(rv) && !isNull(h.hstrFlat) {
+                                let rid = int(js_val.hstrId(rv))
+                                if rid < HSTR_FLAT_HALF {
+                                    let rslot = rid + HSTR_FLAT_HALF
+                                    pokeU64(h.hstrFlat, rslot * 2, u64(0))
+                                    pokeU64(h.hstrFlat, rslot * 2 + 1, u64(cp) | (u64(1) << 32))
+                                }
+                            }
+                            return rv
+                        }
+                    }
                     var out: []byte = withCapacity(ln * 2)
                     var anyNonAsc = false
                     for k in 0..ln {
@@ -7037,6 +7064,42 @@ pub fn (h: mut &Heap) newArray(initCap: int, stackBase: ptr, activeRbx: ptr): u3
     return off
 }
 
+// Allocate a dense SCHEMA_ARRAY initialized directly from src[srcIdx..srcIdx+cnt] without redundant JS_HOLE fill!
+// Note: caller must re-fetch srcOff if GC occurs (pins src in tempPins[2] across allocations).
+pub fn (h: mut &Heap) newArraySlice(srcVal: js_val.JsVal, srcIdx: int, cnt: int): u32 {
+    h.tempPins[2] = srcVal
+    let off = h.allocCell(SCHEMA_ARRAY, false, nullPtr(), nullPtr())
+    h.writeInlineProp(off, 0, js_val.valInt(i32(cnt)))
+    h.writeInlineProp(off, 1, js_val.valInt(i32(0)))
+    h.writeInlineProp(off, 2, js_val.valInt(i32(0)))
+    if cnt <= 0 { h.tempPins[2] = js_val.JS_UNDEF; return off }
+    let buf = h.allocVarSliceRaw(off, cnt)
+    h.setCellAuxOff(off, buf)
+    let srcOff = js_val.asObjOff(h.tempPins[2])
+    h.tempPins[2] = js_val.JS_UNDEF
+    let srcBuf = h.cellAuxOff(srcOff)
+    let srcCap = if srcBuf != u32(0) { int(h.readU32(srcBuf + u32(4))) } else { 0 }
+    var avail = 0
+    if srcIdx < srcCap {
+        let rem = srcCap - srcIdx
+        avail = if rem < cnt { rem } else { cnt }
+    }
+    if avail > 0 {
+        let _cp = cMemcpyAddr(h.cageAddr + int(buf) + 8, h.cageAddr + int(srcBuf) + 8 + srcIdx * 8, avail * 8)
+    }
+    if avail < cnt {
+        h.fillHoles(buf + u32(8 + avail * 8), cnt - avail)
+    }
+    let srcFl = js_val.asInt(h.readInlineProp(srcOff, 1))
+    var nextFl = (srcFl & (i32(1) | ARR_FLAG_MAY_HOLE)) | (if avail < cnt { ARR_FLAG_MAY_HOLE } else { i32(0) })
+    if (nextFl & i32(1)) != i32(0) && off >= IMMIX_BASE {
+        let cOff = CARD_BASE + (off >> CARD_SHIFT)
+        h.writeU8(cOff, h.readU8(cOff) | byte(3))
+    }
+    if nextFl != i32(0) { h.writeInlineProp(off, 1, js_val.valInt(nextFl)) }
+    return off
+}
+
 // Fast bulk generator/async register frame snapshot & restore (avoids per-slot arraySet/cardMarkIfOld).
 pub fn (h: mut &Heap) newGenRegsArr(stackBase: ptr, srcSlot: int, nRegs: int): u32 {
     let off = h.allocCell(SCHEMA_ARRAY, false, nullPtr(), nullPtr())
@@ -7488,11 +7551,8 @@ pub fn (h: mut &Heap) arrayFillHoles(arrOff: u32, fromIdx: int, toIdx: int) {
     if buf == u32(0) { return }
     let cap = int(h.readU32(buf + u32(4)))
     let lim = if toIdx < cap { toIdx } else { cap }
-    var i = if fromIdx < 0 { 0 } else { fromIdx }
-    while i < lim {
-        h.writeU64(buf + u32(8 + i * 8), js_val.JS_HOLE)
-        i += 1
-    }
+    let i = if fromIdx < 0 { 0 } else { fromIdx }
+    if i < lim { h.fillHoles(buf + u32(8 + i * 8), lim - i) }
 }
 
 pub fn (h: mut &Heap) newNativeFn(nativeId: u32): u32 {
