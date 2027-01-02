@@ -1,0 +1,1240 @@
+// node_crypto: Node.js `node:crypto` & global WebCrypto (`globalThis.crypto` + `crypto.subtle`).
+// Backed directly by pure-Lexell `crypto_hash`, `crypto_sym` (with AES-NI hardware acceleration),
+// and `uuid`. Zero-copy RawByteView paths via C memcpy — no per-byte JS loops!
+// Lazy-initialized on first require/import/global access -> 0ms cold startup overhead.
+
+import "crypto_hash" as ch
+import "crypto_sym" as cs
+import "uuid"
+import "strings"
+import "percell"
+import "percell_keys"
+import "./node_bridge"
+import "./node_env"
+import "./node_buffer"
+
+// ---------------------------------------------------------------- Native Slot State (percell)
+
+type HashSlot = record {
+    alive: bool
+    finalized: bool
+    alg: ch.HashAlg
+    hasher: ch.Hasher
+}
+
+type HmacSlot = record {
+    alive: bool
+    finalized: bool
+    alg: ch.HashAlg
+    hmac: ch.Hmac
+}
+
+const CIPHER_AES_GCM: int = 1
+const CIPHER_AES_CBC: int = 2
+const CIPHER_CHACHA: int  = 3
+
+type CipherSlot = record {
+    alive: bool
+    finalized: bool
+    isEncrypt: bool
+    kind: int
+    keyLen: int
+    autoPad: bool
+    authTagLen: int
+    hasTag: bool
+    key: []byte
+    iv: []byte
+    aad: []byte
+    buf: []byte
+    tag: []byte
+}
+
+type CryptoState = record {
+    hashes: []HashSlot
+    hashFree: []int
+    hmacs: []HmacSlot
+    hmacFree: []int
+    ciphers: []CipherSlot
+    cipherFree: []int
+}
+
+fn emptyCryptoState(): []CryptoState { return [] }
+
+fn withCryptoState(f: &fn(mut &CryptoState)) {
+    percell.with[[]CryptoState](percell_keys.NODE_CRYPTO_STATE, emptyCryptoState, fn(slot: mut &[]CryptoState) {
+        if len(slot) == 0 {
+            append(mut &slot, CryptoState{
+                hashes: [], hashFree: [],
+                hmacs: [], hmacFree: [],
+                ciphers: [], cipherFree: []
+            })
+        }
+        f(mut &slot[0])
+    })
+}
+
+pub fn clearCryptoState() {
+    percell.clear[[]CryptoState](percell_keys.NODE_CRYPTO_STATE)
+}
+
+// ---------------------------------------------------------------- Byte / Alg Helpers
+
+fn extractBytesFromVal(vm: mut &node_bridge.Vm, v: node_bridge.JsVal, encVal: node_bridge.JsVal): Option[[]byte] {
+    match node_bridge.rawByteView(vm, v) {
+        Some(rv) {
+            let n = rv.byteLength
+            var out = array(n, byte(0))
+            if n > 0 {
+                node_bridge.memcpyAddr(node_bridge.bytesAddr(&out), rv.viewAddr(), n)
+            }
+            return Some(out)
+        }
+        None {}
+    }
+    if node_bridge.isStr(v) {
+        var enc = node_buffer.ENC_UTF8
+        if node_bridge.isStr(encVal) {
+            let es = node_bridge.valToStr(vm, encVal)
+            let p = node_buffer.parseEncoding(&es)
+            if p >= 0 { enc = p }
+        }
+        return Some(node_buffer.decodeStringBytes(vm, v, enc))
+    }
+    return None
+}
+
+fn appendBytes(dst: mut &[]byte, src: &[byte]) {
+    let oldLen = len(dst)
+    let add = len(src)
+    if add <= 0 { return }
+    var out = array(oldLen + add, byte(0))
+    if oldLen > 0 {
+        node_bridge.memcpyAddr(node_bridge.bytesAddr(&out), node_bridge.bytesAddr(dst), oldLen)
+    }
+    node_bridge.memcpyAddr(node_bridge.bytesAddr(&out) + oldLen, node_bridge.bytesAddr(src), add)
+    dst = out
+}
+
+fn cloneBytes(src: &[byte]): []byte {
+    let n = len(src)
+    var out = array(n, byte(0))
+    if n > 0 {
+        node_bridge.memcpyAddr(node_bridge.bytesAddr(&out), node_bridge.bytesAddr(src), n)
+    }
+    return out
+}
+
+fn normalizeAlgName(s: &str): str {
+    var out: []byte = withCapacity(len(s))
+    for i in 0..len(s) {
+        var b = strByte(s, i)
+        if b == byte('-') || b == byte('_') { continue }
+        if b >= byte('A') && b <= byte('Z') { b = byte(int(b) + 32) }
+        append(mut &out, b)
+    }
+    return strFromBytes(&out)
+}
+
+fn parseHashAlg(s: &str): Option[ch.HashAlg] {
+    let n = normalizeAlgName(s)
+    if n == "sha256" { return Some(ch.HashAlg.Sha256) }
+    if n == "sha512" { return Some(ch.HashAlg.Sha512) }
+    if n == "sha384" { return Some(ch.HashAlg.Sha384) }
+    if n == "sha1" { return Some(ch.HashAlg.Sha1) }
+    if n == "md5" { return Some(ch.HashAlg.Md5) }
+    return None
+}
+
+type CipherSpec = value record {
+    kind: int
+    keyLen: int
+}
+
+fn parseCipherSpec(s: &str): CipherSpec {
+    let n = normalizeAlgName(s)
+    if n == "aes128gcm" { return CipherSpec{kind: CIPHER_AES_GCM, keyLen: 16} }
+    if n == "aes256gcm" { return CipherSpec{kind: CIPHER_AES_GCM, keyLen: 32} }
+    if n == "aes128cbc" { return CipherSpec{kind: CIPHER_AES_CBC, keyLen: 16} }
+    if n == "aes256cbc" { return CipherSpec{kind: CIPHER_AES_CBC, keyLen: 32} }
+    if n == "chacha20poly1305" { return CipherSpec{kind: CIPHER_CHACHA, keyLen: 32} }
+    return CipherSpec{kind: 0, keyLen: 0}
+}
+
+fn encodeDigestResult(vm: mut &node_bridge.Vm, bytes: &[byte], encVal: node_bridge.JsVal): node_bridge.JsVal {
+    if node_bridge.isUndef(encVal) || node_bridge.isNull(encVal) {
+        return node_buffer.makeBufferFromBytes(vm, bytes)
+    }
+    let es = node_bridge.valToStr(vm, encVal)
+    let enc = node_buffer.parseEncoding(&es)
+    if enc < 0 || es == "buffer" {
+        return node_buffer.makeBufferFromBytes(vm, bytes)
+    }
+    let abOff = node_bridge.newArrayBuffer(vm, bytes)
+    let rv = node_bridge.rawByteView(vm, node_bridge.valObj(abOff))
+    match rv {
+        Some(v) {
+            return node_bridge.newStrOwned(vm, node_buffer.encodePtrToStr(v.data, 0, v.byteLength, enc))
+        }
+        None { return node_bridge.JS_EMPTY_STR }
+    }
+}
+
+fn randomIntUnbiased(minVal: int, maxVal: int): Result[int, str] {
+    let range = maxVal - minVal
+    if range <= 0 { return Err("max must be greater than min") }
+    if range > 281474976710655 { return Err("Range must be less than 2^48") }
+    // Rejection sampling using 6 random bytes (48 bits)
+    let limit = (281474976710656 / range) * range
+    while true {
+        match ch.randomBytes(6) {
+            Ok(rb) {
+                var r = 0
+                for i in 0..6 { r = (r << 8) | int(rb[i]) }
+                if r < limit {
+                    return Ok(minVal + (r % range))
+                }
+            }
+            Err(e) { return Err(e) }
+        }
+    }
+    return Err("randomInt failed")
+}
+
+// ---------------------------------------------------------------- Host Dispatch
+
+pub fn dispatchCrypto(vm: mut &node_bridge.Vm, hostId: int, thisVal: node_bridge.JsVal, args: &[node_bridge.JsVal]): node_bridge.JsVal {
+    let _tv = thisVal
+
+    // Hash: new / update / digest / copy / one-shot
+    if hostId == node_env.NHF_CRYPTO_HASH_NEW {
+        if len(args) < 1 { return node_bridge.throwTypeErr(vm, "The \"algorithm\" argument must be of type string") }
+        let algStr = node_bridge.valToStr(vm, args[0])
+        match parseHashAlg(&algStr) {
+            Some(alg) {
+                var slot = -1
+                withCryptoState(fn(st: mut &CryptoState) {
+                    let h = ch.newHasher(alg)
+                    let hs = HashSlot{alive: true, finalized: false, alg: alg, hasher: h}
+                    if len(st.hashFree) > 0 {
+                        slot = pop(mut &st.hashFree)
+                        st.hashes[slot] = hs
+                    } else {
+                        slot = len(st.hashes)
+                        append(mut &st.hashes, hs)
+                    }
+                })
+                return node_bridge.valInt(i32(slot))
+            }
+            None {
+                return node_bridge.throwCodedError(vm, "Error", "ERR_CRYPTO_HASH_UNKNOWN", "Digest method not supported: " + algStr)
+            }
+        }
+    }
+
+    if hostId == node_env.NHF_CRYPTO_HASH_UPDATE {
+        if len(args) < 2 { return node_bridge.JS_FALSE }
+        let slot = int(node_bridge.toI32(vm, args[0]))
+        let encV = if len(args) >= 3 { args[2] } else { node_bridge.JS_UNDEF }
+        match extractBytesFromVal(vm, args[1], encV) {
+            Some(bytes) {
+                var errCode = 0
+                withCryptoState(fn(st: mut &CryptoState) {
+                    if slot < 0 || slot >= len(st.hashes) || !st.hashes[slot].alive { errCode = 1; return }
+                    if st.hashes[slot].finalized { errCode = 2; return }
+                    st.hashes[slot].hasher.update(&bytes)
+                })
+                if errCode != 0 {
+                    return node_bridge.throwCodedError(vm, "Error", "ERR_CRYPTO_HASH_FINALIZED", "Digest already called")
+                }
+                return node_bridge.JS_TRUE
+            }
+            None { return node_bridge.throwTypeErr(vm, "The \"data\" argument must be of type string or Buffer/TypedArray") }
+        }
+    }
+
+    if hostId == node_env.NHF_CRYPTO_HASH_DIGEST {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let slot = int(node_bridge.toI32(vm, args[0]))
+        let encV = if len(args) >= 2 { args[1] } else { node_bridge.JS_UNDEF }
+        var out: []byte = []
+        var errCode = 0
+        withCryptoState(fn(st: mut &CryptoState) {
+            if slot < 0 || slot >= len(st.hashes) || !st.hashes[slot].alive { errCode = 1; return }
+            if st.hashes[slot].finalized { errCode = 2; return }
+            out = st.hashes[slot].hasher.finish()
+            st.hashes[slot].finalized = true
+            st.hashes[slot].alive = false
+            append(mut &st.hashFree, slot)
+        })
+        if errCode == 2 || errCode == 1 {
+            return node_bridge.throwCodedError(vm, "Error", "ERR_CRYPTO_HASH_FINALIZED", "Digest already called")
+        }
+        return encodeDigestResult(vm, &out, encV)
+    }
+
+    if hostId == node_env.NHF_CRYPTO_HASH_COPY {
+        if len(args) < 1 { return node_bridge.valInt(i32(-1)) }
+        let slot = int(node_bridge.toI32(vm, args[0]))
+        var newSlot = -1
+        withCryptoState(fn(st: mut &CryptoState) {
+            if slot < 0 || slot >= len(st.hashes) || !st.hashes[slot].alive || st.hashes[slot].finalized { return }
+            let cloned = st.hashes[slot].hasher.cloneState()
+            let hs = HashSlot{alive: true, finalized: false, alg: st.hashes[slot].alg, hasher: cloned}
+            if len(st.hashFree) > 0 {
+                newSlot = pop(mut &st.hashFree)
+                st.hashes[newSlot] = hs
+            } else {
+                newSlot = len(st.hashes)
+                append(mut &st.hashes, hs)
+            }
+        })
+        return node_bridge.valInt(i32(newSlot))
+    }
+
+    if hostId == node_env.NHF_CRYPTO_HASH_ONE_SHOT {
+        if len(args) < 2 { return node_bridge.JS_UNDEF }
+        let algStr = node_bridge.valToStr(vm, args[0])
+        match parseHashAlg(&algStr) {
+            Some(alg) {
+                match extractBytesFromVal(vm, args[1], node_bridge.JS_UNDEF) {
+                    Some(bytes) {
+                        let d = ch.digest(alg, &bytes)
+                        let abOff = node_bridge.newArrayBuffer(vm, &d)
+                        return node_bridge.valObj(abOff)
+                    }
+                    None { return node_bridge.throwTypeErr(vm, "The \"data\" argument must be a BufferSource") }
+                }
+            }
+            None { return node_bridge.throwCodedError(vm, "NotSupportedError", "ERR_CRYPTO_HASH_UNKNOWN", "Unrecognized algorithm name: " + algStr) }
+        }
+    }
+
+    // HMAC: new / update / digest / copy / one-shot
+    if hostId == node_env.NHF_CRYPTO_HMAC_NEW {
+        if len(args) < 2 { return node_bridge.valInt(i32(-1)) }
+        let algStr = node_bridge.valToStr(vm, args[0])
+        match parseHashAlg(&algStr) {
+            Some(alg) {
+                match extractBytesFromVal(vm, args[1], node_bridge.JS_UNDEF) {
+                    Some(keyBytes) {
+                        var slot = -1
+                        withCryptoState(fn(st: mut &CryptoState) {
+                            let m = ch.newHmac(alg, &keyBytes)
+                            let ms = HmacSlot{alive: true, finalized: false, alg: alg, hmac: m}
+                            if len(st.hmacFree) > 0 {
+                                slot = pop(mut &st.hmacFree)
+                                st.hmacs[slot] = ms
+                            } else {
+                                slot = len(st.hmacs)
+                                append(mut &st.hmacs, ms)
+                            }
+                        })
+                        return node_bridge.valInt(i32(slot))
+                    }
+                    None { return node_bridge.throwTypeErr(vm, "The \"key\" argument must be of type string or Buffer/TypedArray") }
+                }
+            }
+            None { return node_bridge.throwCodedError(vm, "Error", "ERR_CRYPTO_HASH_UNKNOWN", "Digest method not supported: " + algStr) }
+        }
+    }
+
+    if hostId == node_env.NHF_CRYPTO_HMAC_UPDATE {
+        if len(args) < 2 { return node_bridge.JS_FALSE }
+        let slot = int(node_bridge.toI32(vm, args[0]))
+        let encV = if len(args) >= 3 { args[2] } else { node_bridge.JS_UNDEF }
+        match extractBytesFromVal(vm, args[1], encV) {
+            Some(bytes) {
+                var errCode = 0
+                withCryptoState(fn(st: mut &CryptoState) {
+                    if slot < 0 || slot >= len(st.hmacs) || !st.hmacs[slot].alive { errCode = 1; return }
+                    if st.hmacs[slot].finalized { errCode = 2; return }
+                    st.hmacs[slot].hmac.update(&bytes)
+                })
+                if errCode != 0 {
+                    return node_bridge.throwCodedError(vm, "Error", "ERR_CRYPTO_HASH_FINALIZED", "Digest already called")
+                }
+                return node_bridge.JS_TRUE
+            }
+            None { return node_bridge.throwTypeErr(vm, "The \"data\" argument must be of type string or Buffer/TypedArray") }
+        }
+    }
+
+    if hostId == node_env.NHF_CRYPTO_HMAC_DIGEST {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let slot = int(node_bridge.toI32(vm, args[0]))
+        let encV = if len(args) >= 2 { args[1] } else { node_bridge.JS_UNDEF }
+        var out: []byte = []
+        var errCode = 0
+        withCryptoState(fn(st: mut &CryptoState) {
+            if slot < 0 || slot >= len(st.hmacs) || !st.hmacs[slot].alive { errCode = 1; return }
+            if st.hmacs[slot].finalized { errCode = 2; return }
+            out = st.hmacs[slot].hmac.finish()
+            st.hmacs[slot].finalized = true
+            st.hmacs[slot].alive = false
+            append(mut &st.hmacFree, slot)
+        })
+        if errCode != 0 {
+            return node_bridge.throwCodedError(vm, "Error", "ERR_CRYPTO_HASH_FINALIZED", "Digest already called")
+        }
+        return encodeDigestResult(vm, &out, encV)
+    }
+
+    if hostId == node_env.NHF_CRYPTO_HMAC_COPY {
+        if len(args) < 1 { return node_bridge.valInt(i32(-1)) }
+        let slot = int(node_bridge.toI32(vm, args[0]))
+        var newSlot = -1
+        withCryptoState(fn(st: mut &CryptoState) {
+            if slot < 0 || slot >= len(st.hmacs) || !st.hmacs[slot].alive || st.hmacs[slot].finalized { return }
+            let cloned = st.hmacs[slot].hmac.cloneState()
+            let ms = HmacSlot{alive: true, finalized: false, alg: st.hmacs[slot].alg, hmac: cloned}
+            if len(st.hmacFree) > 0 {
+                newSlot = pop(mut &st.hmacFree)
+                st.hmacs[newSlot] = ms
+            } else {
+                newSlot = len(st.hmacs)
+                append(mut &st.hmacs, ms)
+            }
+        })
+        return node_bridge.valInt(i32(newSlot))
+    }
+
+    if hostId == node_env.NHF_CRYPTO_HMAC_ONE_SHOT {
+        if len(args) < 3 { return node_bridge.JS_UNDEF }
+        let algStr = node_bridge.valToStr(vm, args[0])
+        match parseHashAlg(&algStr) {
+            Some(alg) {
+                let kOpt = extractBytesFromVal(vm, args[1], node_bridge.JS_UNDEF)
+                let dOpt = extractBytesFromVal(vm, args[2], node_bridge.JS_UNDEF)
+                if kOpt.isNone() || dOpt.isNone() {
+                    return node_bridge.throwTypeErr(vm, "Invalid key or data for HMAC")
+                }
+                let kb = kOpt.unwrap()
+                let db = dOpt.unwrap()
+                let sig = ch.hmac(alg, &kb, &db)
+                let abOff = node_bridge.newArrayBuffer(vm, &sig)
+                return node_bridge.valObj(abOff)
+            }
+            None { return node_bridge.throwCodedError(vm, "NotSupportedError", "ERR_CRYPTO_HASH_UNKNOWN", "Unrecognized hash: " + algStr) }
+        }
+    }
+
+    // Random bytes / fill / UUID / int / getRandomValues
+    if hostId == node_env.NHF_CRYPTO_RANDOM_BYTES {
+        if len(args) < 1 { return node_bridge.throwTypeErr(vm, "The \"size\" argument must be of type number") }
+        let size = int(node_bridge.toNumber(vm, args[0]))
+        if size < 0 || size > 2147483647 {
+            return node_bridge.throwRangeErr(vm, "The value of \"size\" is out of range")
+        }
+        if size == 0 { return node_buffer.makeBufferZeroed(vm, 0) }
+        match ch.randomBytes(size) {
+            Ok(rb) { return node_buffer.makeBufferFromBytes(vm, &rb) }
+            Err(e) { return node_bridge.throwErr(vm, e) }
+        }
+    }
+
+    if hostId == node_env.NHF_CRYPTO_RANDOM_FILL {
+        if len(args) < 1 { return node_bridge.throwTypeErr(vm, "The \"buffer\" argument must be a Buffer or TypedArray") }
+        match node_bridge.rawByteView(vm, args[0]) {
+            Some(rv) {
+                let off = if len(args) >= 2 && !node_bridge.isUndef(args[1]) { int(node_bridge.toI32(vm, args[1])) } else { 0 }
+                let size = if len(args) >= 3 && !node_bridge.isUndef(args[2]) { int(node_bridge.toI32(vm, args[2])) } else { rv.byteLength - off }
+                if off < 0 || off > rv.byteLength { return node_bridge.throwRangeErr(vm, "The value of \"offset\" is out of range") }
+                if size < 0 || off + size > rv.byteLength { return node_bridge.throwRangeErr(vm, "The value of \"size\" is out of range") }
+                if size > 0 {
+                    match ch.randomBytes(size) {
+                        Ok(rb) {
+                            node_bridge.memcpyAddr(rv.viewAddr() + off, node_bridge.bytesAddr(&rb), size)
+                        }
+                        Err(e) { return node_bridge.throwErr(vm, e) }
+                    }
+                }
+                return args[0]
+            }
+            None { return node_bridge.throwTypeErr(vm, "The \"buffer\" argument must be a Buffer or TypedArray") }
+        }
+    }
+
+    if hostId == node_env.NHF_CRYPTO_GET_RANDOM_VALUES {
+        if len(args) < 1 || !node_bridge.isTypedArray(vm, args[0]) {
+            return node_bridge.throwCodedError(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "Argument must be an integer TypedArray")
+        }
+        let kind = node_bridge.typedArrayKind(vm, node_bridge.asIdx(args[0]))
+        if kind == node_bridge.TA_F32 || kind == node_bridge.TA_F64 {
+            return node_bridge.throwCodedError(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "Float TypedArrays are not supported by getRandomValues")
+        }
+        match node_bridge.rawByteView(vm, args[0]) {
+            Some(rv) {
+                if rv.byteLength > 65536 {
+                    return node_bridge.throwCodedError(vm, "QuotaExceededError", "ERR_CRYPTO_QUOTA_EXCEEDED", "The requested length exceeds 65536 bytes")
+                }
+                if rv.byteLength > 0 {
+                    match ch.randomBytes(rv.byteLength) {
+                        Ok(rb) { node_bridge.memcpyAddr(rv.viewAddr(), node_bridge.bytesAddr(&rb), rv.byteLength) }
+                        Err(e) { return node_bridge.throwErr(vm, e) }
+                    }
+                }
+                return args[0]
+            }
+            None { return node_bridge.throwTypeErr(vm, "Invalid TypedArray") }
+        }
+    }
+
+    if hostId == node_env.NHF_CRYPTO_RANDOM_UUID {
+        match uuid.v4() {
+            Ok(u) { return node_bridge.newStrOwned(vm, u.toStr()) }
+            Err(e) { return node_bridge.throwErr(vm, e.toStr()) }
+        }
+    }
+
+    if hostId == node_env.NHF_CRYPTO_RANDOM_INT {
+        if len(args) < 2 { return node_bridge.throwRangeErr(vm, "randomInt requires min and max") }
+        let minV = int(node_bridge.toNumber(vm, args[0]))
+        let maxV = int(node_bridge.toNumber(vm, args[1]))
+        match randomIntUnbiased(minV, maxV) {
+            Ok(val) { return node_bridge.valNum(float(val)) }
+            Err(e) { return node_bridge.throwRangeErr(vm, &e) }
+        }
+    }
+
+    // timingSafeEqual
+    if hostId == node_env.NHF_CRYPTO_TIMING_SAFE_EQ {
+        if len(args) < 2 {
+            return node_bridge.throwTypeErr(vm, "timingSafeEqual requires two Buffer/TypedArray arguments")
+        }
+        let aOpt = node_bridge.rawByteView(vm, args[0])
+        let bOpt = node_bridge.rawByteView(vm, args[1])
+        if aOpt.isNone() || bOpt.isNone() {
+            return node_bridge.throwTypeErr(vm, "Arguments must be Buffer, TypedArray, or DataView")
+        }
+        let av = aOpt.unwrap()
+        let bv = bOpt.unwrap()
+        if av.byteLength != bv.byteLength {
+            return node_bridge.throwCodedError(vm, "RangeError", "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH", "Input buffers must have the same byte length")
+        }
+        let n = av.byteLength
+        if n == 0 { return node_bridge.JS_TRUE }
+        var ab = array(n, byte(0))
+        var bb = array(n, byte(0))
+        node_bridge.memcpyAddr(node_bridge.bytesAddr(&ab), av.viewAddr(), n)
+        node_bridge.memcpyAddr(node_bridge.bytesAddr(&bb), bv.viewAddr(), n)
+        return node_bridge.valBool(ch.constantTimeEq(&ab, &bb))
+    }
+
+    // PBKDF2: (password, salt, iterations, keylen, digest) -> Buffer
+    if hostId == node_env.NHF_CRYPTO_PBKDF2 {
+        if len(args) < 5 { return node_bridge.throwTypeErr(vm, "pbkdf2 requires 5 arguments") }
+        let pOpt = extractBytesFromVal(vm, args[0], node_bridge.JS_UNDEF)
+        let sOpt = extractBytesFromVal(vm, args[1], node_bridge.JS_UNDEF)
+        if pOpt.isNone() || sOpt.isNone() {
+            return node_bridge.throwTypeErr(vm, "password and salt must be string or Buffer/TypedArray")
+        }
+        let iters = int(node_bridge.toNumber(vm, args[2]))
+        let keyLen = int(node_bridge.toNumber(vm, args[3]))
+        let algStr = node_bridge.valToStr(vm, args[4])
+        if iters < 1 { return node_bridge.throwRangeErr(vm, "iterations must be a positive integer") }
+        if keyLen < 0 { return node_bridge.throwRangeErr(vm, "keylen must be non-negative") }
+        match parseHashAlg(&algStr) {
+            Some(alg) {
+                if keyLen == 0 { return node_buffer.makeBufferZeroed(vm, 0) }
+                let pb = pOpt.unwrap()
+                let sb = sOpt.unwrap()
+                match ch.pbkdf2(alg, &pb, &sb, iters, keyLen) {
+                    Ok(dk) { return node_buffer.makeBufferFromBytes(vm, &dk) }
+                    Err(e) { return node_bridge.throwErr(vm, e) }
+                }
+            }
+            None { return node_bridge.throwCodedError(vm, "TypeError", "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest: " + algStr) }
+        }
+    }
+
+    // HKDF: (digest, ikm, salt, info, keylen) -> ArrayBuffer
+    if hostId == node_env.NHF_CRYPTO_HKDF {
+        if len(args) < 5 { return node_bridge.throwTypeErr(vm, "hkdf requires 5 arguments") }
+        let algStr = node_bridge.valToStr(vm, args[0])
+        let ikmOpt = extractBytesFromVal(vm, args[1], node_bridge.JS_UNDEF)
+        let saltOpt = extractBytesFromVal(vm, args[2], node_bridge.JS_UNDEF)
+        let infoOpt = extractBytesFromVal(vm, args[3], node_bridge.JS_UNDEF)
+        let keyLen = int(node_bridge.toNumber(vm, args[4]))
+        if ikmOpt.isNone() || saltOpt.isNone() || infoOpt.isNone() {
+            return node_bridge.throwTypeErr(vm, "ikm, salt, and info must be string or Buffer/TypedArray")
+        }
+        if keyLen < 0 { return node_bridge.throwRangeErr(vm, "keylen must be non-negative") }
+        match parseHashAlg(&algStr) {
+            Some(alg) {
+                let ikm = ikmOpt.unwrap()
+                let salt = saltOpt.unwrap()
+                let info = infoOpt.unwrap()
+                match ch.hkdf(alg, &salt, &ikm, &info, keyLen) {
+                    Ok(okm) {
+                        let abOff = node_bridge.newArrayBuffer(vm, &okm)
+                        return node_bridge.valObj(abOff)
+                    }
+                    Err(e) { return node_bridge.throwRangeErr(vm, &e) }
+                }
+            }
+            None { return node_bridge.throwCodedError(vm, "TypeError", "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest: " + algStr) }
+        }
+    }
+
+    // Symmetric Ciphers & AEAD (AES-128/256-GCM, AES-128/256-CBC, ChaCha20-Poly1305)
+    if hostId == node_env.NHF_CRYPTO_CIPHER_NEW {
+        if len(args) < 4 { return node_bridge.throwTypeErr(vm, "Invalid cipher arguments") }
+        let isEnc = node_bridge.isTruthy(vm, args[0])
+        let algStr = node_bridge.valToStr(vm, args[1])
+        let spec = parseCipherSpec(&algStr)
+        let kind = spec.kind
+        let reqKeyLen = spec.keyLen
+        if kind == 0 {
+            return node_bridge.throwCodedError(vm, "Error", "ERR_CRYPTO_UNKNOWN_CIPHER", "Unknown cipher: " + algStr)
+        }
+        let kOpt = extractBytesFromVal(vm, args[2], node_bridge.JS_UNDEF)
+        let ivOpt = extractBytesFromVal(vm, args[3], node_bridge.JS_UNDEF)
+        if kOpt.isNone() || ivOpt.isNone() {
+            return node_bridge.throwTypeErr(vm, "key and iv must be Buffer/TypedArray or string")
+        }
+        let keyB = kOpt.unwrap()
+        let ivB = ivOpt.unwrap()
+        if len(&keyB) != reqKeyLen {
+            return node_bridge.throwCodedError(vm, "RangeError", "ERR_CRYPTO_INVALID_KEYLEN", "Invalid key length")
+        }
+        if kind == CIPHER_AES_CBC && len(&ivB) != 16 {
+            return node_bridge.throwCodedError(vm, "RangeError", "ERR_CRYPTO_INVALID_IV", "Invalid initialization vector length")
+        }
+        if (kind == CIPHER_AES_GCM || kind == CIPHER_CHACHA) && len(&ivB) != 12 {
+            return node_bridge.throwCodedError(vm, "RangeError", "ERR_CRYPTO_INVALID_IV", "Invalid initialization vector length")
+        }
+        var tagLen = 16
+        if len(args) >= 5 && !node_bridge.isUndef(args[4]) {
+            tagLen = int(node_bridge.toI32(vm, args[4]))
+            if tagLen < 4 || tagLen > 16 {
+                return node_bridge.throwRangeErr(vm, "Invalid authentication tag length")
+            }
+        }
+        var slot = -1
+        withCryptoState(fn(st: mut &CryptoState) {
+            let csSlot = CipherSlot{
+                alive: true, finalized: false, isEncrypt: isEnc,
+                kind: kind, keyLen: reqKeyLen, autoPad: true,
+                authTagLen: tagLen, hasTag: false,
+                key: cloneBytes(&keyB), iv: cloneBytes(&ivB),
+                aad: [], buf: [], tag: []
+            }
+            if len(st.cipherFree) > 0 {
+                slot = pop(mut &st.cipherFree)
+                st.ciphers[slot] = csSlot
+            } else {
+                slot = len(st.ciphers)
+                append(mut &st.ciphers, csSlot)
+            }
+        })
+        return node_bridge.valInt(i32(slot))
+    }
+
+    if hostId == node_env.NHF_CRYPTO_CIPHER_SET_AAD {
+        if len(args) < 2 { return node_bridge.JS_FALSE }
+        let slot = int(node_bridge.toI32(vm, args[0]))
+        match extractBytesFromVal(vm, args[1], node_bridge.JS_UNDEF) {
+            Some(aad) {
+                withCryptoState(fn(st: mut &CryptoState) {
+                    if slot >= 0 && slot < len(st.ciphers) && st.ciphers[slot].alive {
+                        appendBytes(mut &st.ciphers[slot].aad, &aad)
+                    }
+                })
+                return node_bridge.JS_TRUE
+            }
+            None { return node_bridge.throwTypeErr(vm, "AAD must be Buffer/TypedArray or string") }
+        }
+    }
+
+    if hostId == node_env.NHF_CRYPTO_CIPHER_SET_TAG {
+        if len(args) < 2 { return node_bridge.JS_FALSE }
+        let slot = int(node_bridge.toI32(vm, args[0]))
+        match extractBytesFromVal(vm, args[1], node_bridge.JS_UNDEF) {
+            Some(tag) {
+                withCryptoState(fn(st: mut &CryptoState) {
+                    if slot >= 0 && slot < len(st.ciphers) && st.ciphers[slot].alive {
+                        st.ciphers[slot].tag = cloneBytes(&tag)
+                        st.ciphers[slot].hasTag = true
+                    }
+                })
+                return node_bridge.JS_TRUE
+            }
+            None { return node_bridge.throwTypeErr(vm, "Auth tag must be Buffer/TypedArray") }
+        }
+    }
+
+    if hostId == node_env.NHF_CRYPTO_CIPHER_GET_TAG {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let slot = int(node_bridge.toI32(vm, args[0]))
+        var tagOut: []byte = []
+        var ok = false
+        withCryptoState(fn(st: mut &CryptoState) {
+            if slot >= 0 && slot < len(st.ciphers) && st.ciphers[slot].hasTag {
+                let n = if st.ciphers[slot].authTagLen < len(&st.ciphers[slot].tag) { st.ciphers[slot].authTagLen } else { len(&st.ciphers[slot].tag) }
+                tagOut = array(n, byte(0))
+                if n > 0 {
+                    node_bridge.memcpyAddr(node_bridge.bytesAddr(&tagOut), node_bridge.bytesAddr(&st.ciphers[slot].tag), n)
+                }
+                ok = true
+            }
+        })
+        if !ok { return node_bridge.throwErr(vm, "Invalid state: auth tag not available") }
+        return node_buffer.makeBufferFromBytes(vm, &tagOut)
+    }
+
+    if hostId == node_env.NHF_CRYPTO_CIPHER_SET_AUTOPAD {
+        if len(args) < 2 { return node_bridge.JS_FALSE }
+        let slot = int(node_bridge.toI32(vm, args[0]))
+        let ap = node_bridge.isTruthy(vm, args[1])
+        withCryptoState(fn(st: mut &CryptoState) {
+            if slot >= 0 && slot < len(st.ciphers) && st.ciphers[slot].alive {
+                st.ciphers[slot].autoPad = ap
+            }
+        })
+        return node_bridge.JS_TRUE
+    }
+
+    if hostId == node_env.NHF_CRYPTO_CIPHER_UPDATE {
+        if len(args) < 2 { return node_buffer.makeBufferZeroed(vm, 0) }
+        let slot = int(node_bridge.toI32(vm, args[0]))
+        let inEnc = if len(args) >= 3 { args[2] } else { node_bridge.JS_UNDEF }
+        match extractBytesFromVal(vm, args[1], inEnc) {
+            Some(chunk) {
+                var errCode = 0
+                withCryptoState(fn(st: mut &CryptoState) {
+                    if slot < 0 || slot >= len(st.ciphers) || !st.ciphers[slot].alive { errCode = 1; return }
+                    if st.ciphers[slot].finalized { errCode = 2; return }
+                    appendBytes(mut &st.ciphers[slot].buf, &chunk)
+                })
+                if errCode != 0 { return node_bridge.throwErr(vm, "Invalid state") }
+                return node_buffer.makeBufferZeroed(vm, 0)
+            }
+            None { return node_bridge.throwTypeErr(vm, "The \"data\" argument must be of type string or Buffer/TypedArray") }
+        }
+    }
+
+    if hostId == node_env.NHF_CRYPTO_CIPHER_FINAL {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let slot = int(node_bridge.toI32(vm, args[0]))
+        var isEnc = false
+        var kind = 0
+        var autoPad = true
+        var authTagLen = 16
+        var hasTag = false
+        var key: []byte = []
+        var iv: []byte = []
+        var aad: []byte = []
+        var data: []byte = []
+        var tag: []byte = []
+        var ok = false
+        withCryptoState(fn(st: mut &CryptoState) {
+            if slot < 0 || slot >= len(st.ciphers) || !st.ciphers[slot].alive || st.ciphers[slot].finalized { return }
+            isEnc = st.ciphers[slot].isEncrypt
+            kind = st.ciphers[slot].kind
+            autoPad = st.ciphers[slot].autoPad
+            authTagLen = st.ciphers[slot].authTagLen
+            hasTag = st.ciphers[slot].hasTag
+            key = cloneBytes(&st.ciphers[slot].key)
+            iv = cloneBytes(&st.ciphers[slot].iv)
+            aad = cloneBytes(&st.ciphers[slot].aad)
+            data = cloneBytes(&st.ciphers[slot].buf)
+            tag = cloneBytes(&st.ciphers[slot].tag)
+            st.ciphers[slot].finalized = true
+            ok = true
+        })
+        if !ok { return node_bridge.throwErr(vm, "Invalid state") }
+
+        var out: []byte = []
+        var errMsg = ""
+        if kind == CIPHER_AES_GCM {
+            match cs.newAesGcm(&key) {
+                Ok(g) {
+                    if isEnc {
+                        out = array(len(&data), byte(0))
+                        var tagOut = array(16, byte(0))
+                        match g.seal(&iv, &aad, &data, mut &out, mut &tagOut) {
+                            Ok(_) {
+                                withCryptoState(fn(st: mut &CryptoState) {
+                                    if slot >= 0 && slot < len(st.ciphers) {
+                                        st.ciphers[slot].tag = cloneBytes(&tagOut)
+                                        st.ciphers[slot].hasTag = true
+                                    }
+                                })
+                            }
+                            Err(e) { errMsg = e }
+                        }
+                    } else {
+                        if !hasTag || len(&tag) < authTagLen {
+                            errMsg = "Unsupported state or unable to authenticate data"
+                        } else {
+                            out = array(len(&data), byte(0))
+                            if !g.open(&iv, &aad, &data, &tag, mut &out) {
+                                errMsg = "Unsupported state or unable to authenticate data"
+                            }
+                        }
+                    }
+                }
+                Err(e) { errMsg = e }
+            }
+        } else if kind == CIPHER_CHACHA {
+            match cs.newChaCha20Poly1305(&key) {
+                Ok(c) {
+                    if isEnc {
+                        out = array(len(&data), byte(0))
+                        var tagOut = array(16, byte(0))
+                        match c.seal(&iv, &aad, &data, mut &out, mut &tagOut) {
+                            Ok(_) {
+                                withCryptoState(fn(st: mut &CryptoState) {
+                                    if slot >= 0 && slot < len(st.ciphers) {
+                                        st.ciphers[slot].tag = cloneBytes(&tagOut)
+                                        st.ciphers[slot].hasTag = true
+                                    }
+                                })
+                            }
+                            Err(e) { errMsg = e }
+                        }
+                    } else {
+                        if !hasTag || len(&tag) != 16 {
+                            errMsg = "Unsupported state or unable to authenticate data"
+                        } else {
+                            out = array(len(&data), byte(0))
+                            if !c.open(&iv, &aad, &data, &tag, mut &out) {
+                                errMsg = "Unsupported state or unable to authenticate data"
+                            }
+                        }
+                    }
+                }
+                Err(e) { errMsg = e }
+            }
+        } else if kind == CIPHER_AES_CBC {
+            let res = if isEnc { cs.aesCbcEncrypt(&key, &iv, &data, autoPad) } else { cs.aesCbcDecrypt(&key, &iv, &data, autoPad) }
+            match res {
+                Ok(b) { out = b }
+                Err(e) { errMsg = e }
+            }
+        }
+
+        // Release cipher memory on decrypt (or keep tag for encrypt until GC/reset)
+        if !isEnc {
+            withCryptoState(fn(st: mut &CryptoState) {
+                if slot >= 0 && slot < len(st.ciphers) {
+                    st.ciphers[slot].alive = false
+                    st.ciphers[slot].buf = []
+                    st.ciphers[slot].aad = []
+                    st.ciphers[slot].key = []
+                    append(mut &st.cipherFree, slot)
+                }
+            })
+        } else {
+            withCryptoState(fn(st: mut &CryptoState) {
+                if slot >= 0 && slot < len(st.ciphers) {
+                    st.ciphers[slot].buf = []
+                    st.ciphers[slot].aad = []
+                    st.ciphers[slot].key = []
+                }
+            })
+        }
+
+        if len(&errMsg) > 0 { return node_bridge.throwErr(vm, &errMsg) }
+        return node_buffer.makeBufferFromBytes(vm, &out)
+    }
+
+    // Fast one-shot AES-GCM for WebCrypto subtle.encrypt / subtle.decrypt (returns ArrayBuffer with ct || tag)
+    if hostId == node_env.NHF_CRYPTO_AES_GCM_ENCRYPT {
+        if len(args) < 4 { return node_bridge.throwTypeErr(vm, "Invalid arguments") }
+        let kOpt = extractBytesFromVal(vm, args[0], node_bridge.JS_UNDEF)
+        let ivOpt = extractBytesFromVal(vm, args[1], node_bridge.JS_UNDEF)
+        let aadOpt = extractBytesFromVal(vm, args[2], node_bridge.JS_UNDEF)
+        let ptOpt = extractBytesFromVal(vm, args[3], node_bridge.JS_UNDEF)
+        if kOpt.isNone() || ivOpt.isNone() || ptOpt.isNone() {
+            return node_bridge.throwTypeErr(vm, "Invalid AES-GCM arguments")
+        }
+        let key = kOpt.unwrap()
+        let iv = ivOpt.unwrap()
+        let aad: []byte = if aadOpt.isSome() { aadOpt.unwrap() } else { [] }
+        let pt = ptOpt.unwrap()
+        match cs.aesGcmSeal(&key, &iv, &aad, &pt) {
+            Ok(sealed) {
+                let abOff = node_bridge.newArrayBuffer(vm, &sealed)
+                return node_bridge.valObj(abOff)
+            }
+            Err(e) { return node_bridge.throwErr(vm, &e) }
+        }
+    }
+
+    if hostId == node_env.NHF_CRYPTO_AES_GCM_DECRYPT {
+        if len(args) < 4 { return node_bridge.throwTypeErr(vm, "Invalid arguments") }
+        let kOpt = extractBytesFromVal(vm, args[0], node_bridge.JS_UNDEF)
+        let ivOpt = extractBytesFromVal(vm, args[1], node_bridge.JS_UNDEF)
+        let aadOpt = extractBytesFromVal(vm, args[2], node_bridge.JS_UNDEF)
+        let ctOpt = extractBytesFromVal(vm, args[3], node_bridge.JS_UNDEF)
+        if kOpt.isNone() || ivOpt.isNone() || ctOpt.isNone() {
+            return node_bridge.throwTypeErr(vm, "Invalid AES-GCM arguments")
+        }
+        let key = kOpt.unwrap()
+        let iv = ivOpt.unwrap()
+        let aad: []byte = if aadOpt.isSome() { aadOpt.unwrap() } else { [] }
+        let ct = ctOpt.unwrap()
+        match cs.aesGcmOpen(&key, &iv, &aad, &ct) {
+            Ok(pt) {
+                let abOff = node_bridge.newArrayBuffer(vm, &pt)
+                return node_bridge.valObj(abOff)
+            }
+            Err(e) { return node_bridge.throwErr(vm, &e) }
+        }
+    }
+
+    return node_bridge.JS_UNDEF
+}
+
+// ---------------------------------------------------------------- Lazy JS Wrapper
+
+fn buildRawCryptoObj(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    let off = node_bridge.newPlainObj(vm)
+    let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(off))
+    let l = node_bridge.asIdx(node_bridge.tempRootAt(vm, rm))
+    node_bridge.installHostMethod(vm, l, "hashNew", node_env.NHF_CRYPTO_HASH_NEW)
+    node_bridge.installHostMethod(vm, l, "hashUpdate", node_env.NHF_CRYPTO_HASH_UPDATE)
+    node_bridge.installHostMethod(vm, l, "hashDigest", node_env.NHF_CRYPTO_HASH_DIGEST)
+    node_bridge.installHostMethod(vm, l, "hashCopy", node_env.NHF_CRYPTO_HASH_COPY)
+    node_bridge.installHostMethod(vm, l, "hashOneShot", node_env.NHF_CRYPTO_HASH_ONE_SHOT)
+    node_bridge.installHostMethod(vm, l, "hmacNew", node_env.NHF_CRYPTO_HMAC_NEW)
+    node_bridge.installHostMethod(vm, l, "hmacUpdate", node_env.NHF_CRYPTO_HMAC_UPDATE)
+    node_bridge.installHostMethod(vm, l, "hmacDigest", node_env.NHF_CRYPTO_HMAC_DIGEST)
+    node_bridge.installHostMethod(vm, l, "hmacCopy", node_env.NHF_CRYPTO_HMAC_COPY)
+    node_bridge.installHostMethod(vm, l, "hmacOneShot", node_env.NHF_CRYPTO_HMAC_ONE_SHOT)
+    node_bridge.installHostMethod(vm, l, "randomBytes", node_env.NHF_CRYPTO_RANDOM_BYTES)
+    node_bridge.installHostMethod(vm, l, "randomFill", node_env.NHF_CRYPTO_RANDOM_FILL)
+    node_bridge.installHostMethod(vm, l, "randomUUID", node_env.NHF_CRYPTO_RANDOM_UUID)
+    node_bridge.installHostMethod(vm, l, "randomInt", node_env.NHF_CRYPTO_RANDOM_INT)
+    node_bridge.installHostMethod(vm, l, "timingSafeEqual", node_env.NHF_CRYPTO_TIMING_SAFE_EQ)
+    node_bridge.installHostMethod(vm, l, "pbkdf2", node_env.NHF_CRYPTO_PBKDF2)
+    node_bridge.installHostMethod(vm, l, "hkdf", node_env.NHF_CRYPTO_HKDF)
+    node_bridge.installHostMethod(vm, l, "cipherNew", node_env.NHF_CRYPTO_CIPHER_NEW)
+    node_bridge.installHostMethod(vm, l, "cipherSetAAD", node_env.NHF_CRYPTO_CIPHER_SET_AAD)
+    node_bridge.installHostMethod(vm, l, "cipherSetTag", node_env.NHF_CRYPTO_CIPHER_SET_TAG)
+    node_bridge.installHostMethod(vm, l, "cipherGetTag", node_env.NHF_CRYPTO_CIPHER_GET_TAG)
+    node_bridge.installHostMethod(vm, l, "cipherSetAutoPad", node_env.NHF_CRYPTO_CIPHER_SET_AUTOPAD)
+    node_bridge.installHostMethod(vm, l, "cipherUpdate", node_env.NHF_CRYPTO_CIPHER_UPDATE)
+    node_bridge.installHostMethod(vm, l, "cipherFinal", node_env.NHF_CRYPTO_CIPHER_FINAL)
+    node_bridge.installHostMethod(vm, l, "aesGcmEncrypt", node_env.NHF_CRYPTO_AES_GCM_ENCRYPT)
+    node_bridge.installHostMethod(vm, l, "aesGcmDecrypt", node_env.NHF_CRYPTO_AES_GCM_DECRYPT)
+    node_bridge.installHostMethod(vm, l, "getRandomValues", node_env.NHF_CRYPTO_GET_RANDOM_VALUES)
+    let out = node_bridge.tempRootAt(vm, rm)
+    node_bridge.popTempRootsTo(vm, rm)
+    return out
+}
+
+fn cryptoJsWrapperSource(): str {
+    var L: []str = [
+        "(function(raw, Buffer) {",
+        "'use strict';",
+        "function normAlg(a) { return typeof a === 'string' ? a : (a && a.name ? String(a.name) : ''); }",
+        "function toBytes(d) {",
+        "  if (d instanceof ArrayBuffer) return new Uint8Array(d);",
+        "  if (ArrayBuffer.isView(d)) return new Uint8Array(d.buffer, d.byteOffset, d.byteLength);",
+        "  if (typeof d === 'string') return Buffer.from(d, 'utf8');",
+        "  return d;",
+        "}",
+        "function bufToArrayBuffer(b) {",
+        "  if (b instanceof ArrayBuffer) return b;",
+        "  var ab = new ArrayBuffer(b.byteLength);",
+        "  new Uint8Array(ab).set(new Uint8Array(b.buffer, b.byteOffset, b.byteLength));",
+        "  return ab;",
+        "}",
+        "function encodeOut(buf, enc) {",
+        "  if (!enc || enc === 'buffer') return buf;",
+        "  return buf.toString(enc);",
+        "}",
+        "",
+        "class Hash {",
+        "  constructor(alg) { this._slot = raw.hashNew(String(alg)); }",
+        "  update(data, inputEnc) { raw.hashUpdate(this._slot, data, inputEnc); return this; }",
+        "  digest(enc) { return raw.hashDigest(this._slot, enc); }",
+        "  copy() {",
+        "    var ns = raw.hashCopy(this._slot);",
+        "    if (ns < 0) throw new Error('Digest already called');",
+        "    var h = Object.create(Hash.prototype);",
+        "    h._slot = ns;",
+        "    return h;",
+        "  }",
+        "}",
+        "",
+        "class Hmac {",
+        "  constructor(alg, key) { this._slot = raw.hmacNew(String(alg), key); }",
+        "  update(data, inputEnc) { raw.hmacUpdate(this._slot, data, inputEnc); return this; }",
+        "  digest(enc) { return raw.hmacDigest(this._slot, enc); }",
+        "  copy() {",
+        "    var ns = raw.hmacCopy(this._slot);",
+        "    if (ns < 0) throw new Error('Digest already called');",
+        "    var h = Object.create(Hmac.prototype);",
+        "    h._slot = ns;",
+        "    return h;",
+        "  }",
+        "}",
+        "",
+        "class Cipher {",
+        "  constructor(isEnc, alg, key, iv, opts) {",
+        "    var tagLen = (opts && opts.authTagLength !== undefined) ? opts.authTagLength : 16;",
+        "    this._slot = raw.cipherNew(isEnc, String(alg), key, iv, tagLen);",
+        "    this._isEnc = isEnc;",
+        "  }",
+        "  setAAD(buf) { raw.cipherSetAAD(this._slot, buf); return this; }",
+        "  setAuthTag(buf) { raw.cipherSetTag(this._slot, buf); return this; }",
+        "  getAuthTag() { return raw.cipherGetTag(this._slot); }",
+        "  setAutoPadding(ap) { raw.cipherSetAutoPad(this._slot, ap !== false); return this; }",
+        "  update(data, inEnc, outEnc) {",
+        "    var b = raw.cipherUpdate(this._slot, data, inEnc);",
+        "    return encodeOut(b, outEnc);",
+        "  }",
+        "  final(outEnc) {",
+        "    var b = raw.cipherFinal(this._slot);",
+        "    return encodeOut(b, outEnc);",
+        "  }",
+        "}",
+        "",
+        "class CryptoKey {",
+        "  constructor(type, extractable, algorithm, usages, rawBytes) {",
+        "    this.type = type;",
+        "    this.extractable = Boolean(extractable);",
+        "    this.algorithm = algorithm;",
+        "    this.usages = usages ? usages.slice() : [];",
+        "    this._raw = rawBytes;",
+        "  }",
+        "}",
+        "",
+        "var subtle = {",
+        "  digest: function(alg, data) {",
+        "    try { return Promise.resolve(raw.hashOneShot(normAlg(alg), toBytes(data))); }",
+        "    catch (e) { return Promise.reject(e); }",
+        "  },",
+        "  importKey: function(format, keyData, alg, extractable, usages) {",
+        "    try {",
+        "      if (format !== 'raw') throw new Error('Unsupported key format: ' + format);",
+        "      var name = normAlg(alg).toUpperCase();",
+        "      var algObj = typeof alg === 'string' ? { name: name } : Object.assign({}, alg, { name: name });",
+        "      var copy = new Uint8Array(toBytes(keyData).byteLength);",
+        "      copy.set(toBytes(keyData));",
+        "      if (name === 'AES-GCM' && !algObj.length) algObj.length = copy.byteLength * 8;",
+        "      if (name === 'HMAC' && algObj.hash) {",
+        "        var hn = normAlg(algObj.hash).toUpperCase();",
+        "        algObj.hash = { name: hn };",
+        "      }",
+        "      return Promise.resolve(new CryptoKey('secret', extractable, algObj, usages, copy));",
+        "    } catch (e) { return Promise.reject(e); }",
+        "  },",
+        "  exportKey: function(format, key) {",
+        "    try {",
+        "      if (format !== 'raw') throw new Error('Unsupported key format: ' + format);",
+        "      if (!key || !key.extractable) throw new Error('Key is not extractable');",
+        "      return Promise.resolve(bufToArrayBuffer(key._raw));",
+        "    } catch (e) { return Promise.reject(e); }",
+        "  },",
+        "  sign: function(alg, key, data) {",
+        "    try {",
+        "      var name = normAlg(alg).toUpperCase();",
+        "      if (name !== 'HMAC') throw new Error('Unsupported sign algorithm: ' + name);",
+        "      var h = normAlg(key.algorithm.hash);",
+        "      return Promise.resolve(raw.hmacOneShot(h, key._raw, toBytes(data)));",
+        "    } catch (e) { return Promise.reject(e); }",
+        "  },",
+        "  verify: function(alg, key, sig, data) {",
+        "    try {",
+        "      var name = normAlg(alg).toUpperCase();",
+        "      if (name !== 'HMAC') throw new Error('Unsupported verify algorithm: ' + name);",
+        "      var h = normAlg(key.algorithm.hash);",
+        "      var expected = new Uint8Array(raw.hmacOneShot(h, key._raw, toBytes(data)));",
+        "      var actual = toBytes(sig);",
+        "      if (expected.byteLength !== actual.byteLength) return Promise.resolve(false);",
+        "      return Promise.resolve(raw.timingSafeEqual(expected, actual));",
+        "    } catch (e) { return Promise.reject(e); }",
+        "  },",
+        "  encrypt: function(alg, key, data) {",
+        "    try {",
+        "      var name = normAlg(alg).toUpperCase();",
+        "      if (name !== 'AES-GCM') throw new Error('Unsupported encrypt algorithm: ' + name);",
+        "      var aad = alg.additionalData ? toBytes(alg.additionalData) : new Uint8Array(0);",
+        "      return Promise.resolve(raw.aesGcmEncrypt(key._raw, toBytes(alg.iv), aad, toBytes(data)));",
+        "    } catch (e) { return Promise.reject(e); }",
+        "  },",
+        "  decrypt: function(alg, key, data) {",
+        "    try {",
+        "      var name = normAlg(alg).toUpperCase();",
+        "      if (name !== 'AES-GCM') throw new Error('Unsupported decrypt algorithm: ' + name);",
+        "      var aad = alg.additionalData ? toBytes(alg.additionalData) : new Uint8Array(0);",
+        "      return Promise.resolve(raw.aesGcmDecrypt(key._raw, toBytes(alg.iv), aad, toBytes(data)));",
+        "    } catch (e) { return Promise.reject(e); }",
+        "  },",
+        "  deriveBits: function(alg, baseKey, length) {",
+        "    try {",
+        "      var name = normAlg(alg).toUpperCase();",
+        "      var byteLen = length >>> 3;",
+        "      if (name === 'PBKDF2') {",
+        "        var h = normAlg(alg.hash);",
+        "        var buf = raw.pbkdf2(baseKey._raw, toBytes(alg.salt), alg.iterations, byteLen, h);",
+        "        return Promise.resolve(bufToArrayBuffer(buf));",
+        "      }",
+        "      if (name === 'HKDF') {",
+        "        var h2 = normAlg(alg.hash);",
+        "        var ab = raw.hkdf(h2, baseKey._raw, toBytes(alg.salt), toBytes(alg.info), byteLen);",
+        "        return Promise.resolve(ab);",
+        "      }",
+        "      throw new Error('Unsupported deriveBits algorithm: ' + name);",
+        "    } catch (e) { return Promise.reject(e); }",
+        "  },",
+        "  deriveKey: function(alg, baseKey, derivedKeyType, extractable, usages) {",
+        "    return subtle.deriveBits(alg, baseKey, derivedKeyType.length || 256).then(function(bits) {",
+        "      return subtle.importKey('raw', bits, derivedKeyType, extractable, usages);",
+        "    });",
+        "  }",
+        "};",
+        "",
+        "var webcrypto = {",
+        "  getRandomValues: function(ta) { return raw.getRandomValues(ta); },",
+        "  randomUUID: function() { return raw.randomUUID(); },",
+        "  subtle: subtle,",
+        "  CryptoKey: CryptoKey",
+        "};",
+        "",
+        "function randomBytes(size, cb) {",
+        "  if (typeof cb === 'function') {",
+        "    try {",
+        "      var b = raw.randomBytes(size);",
+        "      process.nextTick(function() { cb(null, b); });",
+        "    } catch (e) { process.nextTick(function() { cb(e); }); }",
+        "    return;",
+        "  }",
+        "  return raw.randomBytes(size);",
+        "}",
+        "function randomFillSync(buf, offset, size) { return raw.randomFill(buf, offset, size); }",
+        "function randomFill(buf, offset, size, cb) {",
+        "  if (typeof offset === 'function') { cb = offset; offset = undefined; size = undefined; }",
+        "  else if (typeof size === 'function') { cb = size; size = undefined; }",
+        "  try {",
+        "    var res = raw.randomFill(buf, offset, size);",
+        "    process.nextTick(function() { cb(null, res); });",
+        "  } catch (e) { process.nextTick(function() { cb(e); }); }",
+        "}",
+        "function randomInt(min, max, cb) {",
+        "  if (typeof max === 'function') { cb = max; max = min; min = 0; }",
+        "  else if (max === undefined) { max = min; min = 0; }",
+        "  if (typeof cb === 'function') {",
+        "    try {",
+        "      var v = raw.randomInt(min, max);",
+        "      process.nextTick(function() { cb(null, v); });",
+        "    } catch (e) { process.nextTick(function() { cb(e); }); }",
+        "    return;",
+        "  }",
+        "  return raw.randomInt(min, max);",
+        "}",
+        "function pbkdf2(password, salt, iterations, keylen, digest, cb) {",
+        "  try {",
+        "    var b = raw.pbkdf2(password, salt, iterations, keylen, digest);",
+        "    process.nextTick(function() { cb(null, b); });",
+        "  } catch (e) { process.nextTick(function() { cb(e); }); }",
+        "}",
+        "function hkdf(digest, ikm, salt, info, keylen, cb) {",
+        "  try {",
+        "    var ab = raw.hkdf(digest, ikm, salt, info, keylen);",
+        "    process.nextTick(function() { cb(null, ab); });",
+        "  } catch (e) { process.nextTick(function() { cb(e); }); }",
+        "}",
+        "",
+        "var mod = {",
+        "  createHash: function(alg) { return new Hash(alg); },",
+        "  createHmac: function(alg, key) { return new Hmac(alg, key); },",
+        "  createCipheriv: function(alg, key, iv, opts) { return new Cipher(true, alg, key, iv, opts); },",
+        "  createDecipheriv: function(alg, key, iv, opts) { return new Cipher(false, alg, key, iv, opts); },",
+        "  randomBytes: randomBytes,",
+        "  randomFillSync: randomFillSync,",
+        "  randomFill: randomFill,",
+        "  randomUUID: function() { return raw.randomUUID(); },",
+        "  randomInt: randomInt,",
+        "  timingSafeEqual: function(a, b) { return raw.timingSafeEqual(a, b); },",
+        "  pbkdf2Sync: function(p, s, i, k, d) { return raw.pbkdf2(p, s, i, k, d); },",
+        "  pbkdf2: pbkdf2,",
+        "  hkdfSync: function(d, ikm, s, info, k) { return raw.hkdf(d, ikm, s, info, k); },",
+        "  hkdf: hkdf,",
+        "  getHashes: function() { return ['md5', 'sha1', 'sha256', 'sha384', 'sha512']; },",
+        "  getRandomValues: webcrypto.getRandomValues,",
+        "  subtle: subtle,",
+        "  webcrypto: webcrypto,",
+        "  Hash: Hash,",
+        "  Hmac: Hmac,",
+        "  Cipher: Cipher,",
+        "  Decipher: Cipher,",
+        "  CryptoKey: CryptoKey",
+        "};",
+        "mod.default = mod;",
+        "return { mod: mod, webcrypto: webcrypto };",
+        "})"
+    ]
+    return strings.join(&L, "\n")
+}
+
+fn ensureCryptoPair(vm: mut &node_bridge.Vm) {
+    var hasMod = false
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 && node_bridge.isObj(slot[0].cryptoModVal) { hasMod = true }
+    })
+    if hasMod { return }
+
+    let rawV = buildRawCryptoObj(vm)
+    let rmRaw = node_bridge.pushTempRoot(vm, rawV)
+    let bufC = node_buffer.ensureBuffer(vm)
+    let rmBuf = node_bridge.pushTempRoot(vm, bufC)
+
+    let src = cryptoJsWrapperSource()
+    var factory = node_bridge.JS_UNDEF
+    match node_bridge.compileEvalExpr(vm, &src, "node:crypto") {
+        Ok(f) { factory = f }
+        Err(msg) {
+            node_bridge.popTempRootsTo(vm, rmRaw)
+            let _e = node_bridge.throwErr(vm, "node:crypto init failed: " + msg)
+            return
+        }
+    }
+    let rmF = node_bridge.pushTempRoot(vm, factory)
+    var callArgs: []node_bridge.JsVal = [
+        node_bridge.tempRootAt(vm, rmRaw),
+        node_bridge.tempRootAt(vm, rmBuf)
+    ]
+    var pairVal = node_bridge.JS_UNDEF
+    match node_bridge.callVal(vm, node_bridge.tempRootAt(vm, rmF), node_bridge.JS_UNDEF, &callArgs) {
+        Ok(v) { pairVal = v }
+        Err(msg) {
+            node_bridge.popTempRootsTo(vm, rmRaw)
+            let _e = node_bridge.throwErr(vm, "node:crypto init failed: " + msg)
+            return
+        }
+    }
+    let rmP = node_bridge.pushTempRoot(vm, pairVal)
+    let pOff = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmP))
+    let modV = node_bridge.getProp(vm, pOff, node_bridge.internProp(vm, "mod"))
+    let wcV = node_bridge.getProp(vm, pOff, node_bridge.internProp(vm, "webcrypto"))
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 {
+            slot[0].cryptoModVal = modV
+            slot[0].webCryptoVal = wcV
+        }
+    })
+    node_bridge.popTempRootsTo(vm, rmRaw)
+}
+
+pub fn ensureCryptoModule(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    ensureCryptoPair(vm)
+    var out = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { out = slot[0].cryptoModVal }
+    })
+    return out
+}
+
+pub fn ensureWebCrypto(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    ensureCryptoPair(vm)
+    var out = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { out = slot[0].webCryptoVal }
+    })
+    return out
+}

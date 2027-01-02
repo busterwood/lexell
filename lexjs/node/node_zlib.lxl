@@ -1,0 +1,502 @@
+// node_zlib: Node.js `node:zlib` backed directly by pure-Lexell `lexell/lib/zlib.lxl`.
+// Supports one-shot sync & async APIs (gzip/gunzip/deflate/inflate/deflateRaw/inflateRaw/unzip),
+// genuine `stream.Transform` classes backed by streaming `Deflater`/`Inflater`,
+// `zlib.constants`, and `zlib.crc32`. Zero-copy RawByteView paths via C memcpy.
+
+import "zlib"
+import "strings"
+import "percell"
+import "percell_keys"
+import "./node_bridge"
+import "./node_env"
+import "./node_buffer"
+import "./node_stream"
+
+// ---------------------------------------------------------------- Streaming Slot State (percell)
+
+const KIND_GZIP: int        = 0
+const KIND_GUNZIP: int      = 1
+const KIND_DEFLATE: int     = 2
+const KIND_INFLATE: int     = 3
+const KIND_DEFLATE_RAW: int = 4
+const KIND_INFLATE_RAW: int = 5
+const KIND_UNZIP: int       = 6
+
+type DefSlot = record {
+    alive: bool
+    def: zlib.Deflater
+}
+
+type InfSlot = record {
+    alive: bool
+    inf: zlib.Inflater
+}
+
+type ZlibState = record {
+    deflaters: []DefSlot
+    defFree: []int
+    inflaters: []InfSlot
+    infFree: []int
+}
+
+fn emptyZlibState(): []ZlibState { return [] }
+
+fn withZlibState(f: &fn(mut &ZlibState)) {
+    percell.with[[]ZlibState](percell_keys.NODE_ZLIB_STATE, emptyZlibState, fn(slot: mut &[]ZlibState) {
+        if len(slot) == 0 {
+            append(mut &slot, ZlibState{
+                deflaters: [], defFree: [],
+                inflaters: [], infFree: []
+            })
+        }
+        f(mut &slot[0])
+    })
+}
+
+pub fn clearZlibState() {
+    percell.clear[[]ZlibState](percell_keys.NODE_ZLIB_STATE)
+}
+
+// ---------------------------------------------------------------- Zero-Copy Input/Output Helpers
+
+fn readInputStr(vm: mut &node_bridge.Vm, v: node_bridge.JsVal): Option[str] {
+    match node_bridge.rawByteView(vm, v) {
+        Some(rv) {
+            let n = rv.byteLength
+            if n == 0 { return Some("") }
+            var bs = array(n, byte(0))
+            node_bridge.memcpyAddr(node_bridge.bytesAddr(&bs), rv.viewAddr(), n)
+            return Some(strFromBytes(&bs))
+        }
+        None {}
+    }
+    if node_bridge.isStr(v) {
+        return Some(node_bridge.valToStr(vm, v))
+    }
+    return None
+}
+
+fn strToBuffer(vm: mut &node_bridge.Vm, s: &str): node_bridge.JsVal {
+    let n = len(s)
+    if n == 0 { return node_buffer.makeBufferZeroed(vm, 0) }
+    let bs = strToBytes(s)
+    return node_buffer.makeBufferFromBytes(vm, &bs)
+}
+
+// ---------------------------------------------------------------- Host Dispatch
+
+pub fn dispatchZlib(vm: mut &node_bridge.Vm, hostId: int, thisVal: node_bridge.JsVal, args: &[node_bridge.JsVal]): node_bridge.JsVal {
+    let _tv = thisVal
+
+    // One-shot compress: (mode: 0=gzip, 1=zlib, 2=raw, data, level?)
+    if hostId == node_env.NHF_ZLIB_COMPRESS {
+        if len(args) < 2 { return node_bridge.throwTypeErr(vm, "Missing buffer argument") }
+        let mode = int(node_bridge.toI32(vm, args[0]))
+        let level = if len(args) >= 3 && !node_bridge.isUndef(args[2]) { int(node_bridge.toI32(vm, args[2])) } else { zlib.LEVEL_DEFAULT }
+        match readInputStr(vm, args[1]) {
+            Some(data) {
+                let res = if mode == 0 { zlib.gzipLevel(&data, level) }
+                          else if mode == 1 { zlib.zlibCompressLevel(&data, level) }
+                          else { zlib.deflateLevel(&data, level) }
+                match res {
+                    Ok(out) { return strToBuffer(vm, &out) }
+                    Err(e) { return node_bridge.throwErr(vm, &e.toStr()) }
+                }
+            }
+            None { return node_bridge.throwTypeErr(vm, "The \"buffer\" argument must be of type string or Buffer/TypedArray") }
+        }
+    }
+
+    // One-shot decompress: (mode: 0=gzip, 1=zlib, 2=raw, 3=auto, data)
+    if hostId == node_env.NHF_ZLIB_DECOMPRESS {
+        if len(args) < 2 { return node_bridge.throwTypeErr(vm, "Missing buffer argument") }
+        let mode = int(node_bridge.toI32(vm, args[0]))
+        match readInputStr(vm, args[1]) {
+            Some(data) {
+                let res = if mode == 0 { zlib.gunzip(&data) }
+                          else if mode == 1 { zlib.zlibDecompress(&data) }
+                          else if mode == 2 { zlib.inflate(&data) }
+                          else { zlib.decompress(&data) }
+                match res {
+                    Ok(out) { return strToBuffer(vm, &out) }
+                    Err(e) { return node_bridge.throwErr(vm, &e.toStr()) }
+                }
+            }
+            None { return node_bridge.throwTypeErr(vm, "The \"buffer\" argument must be of type string or Buffer/TypedArray") }
+        }
+    }
+
+    // Streaming Deflater / Inflater: handle encodes (isInflater << 30) | slot
+    if hostId == node_env.NHF_ZLIB_STREAM_NEW {
+        if len(args) < 1 { return node_bridge.valInt(i32(-1)) }
+        let kind = int(node_bridge.toI32(vm, args[0]))
+        let level = if len(args) >= 2 && !node_bridge.isUndef(args[1]) { int(node_bridge.toI32(vm, args[1])) } else { zlib.LEVEL_DEFAULT }
+        if kind == KIND_GZIP || kind == KIND_DEFLATE || kind == KIND_DEFLATE_RAW {
+            let res = if kind == KIND_GZIP { zlib.newGzip(level) }
+                      else if kind == KIND_DEFLATE { zlib.newZlib(level) }
+                      else { zlib.newDeflate(level) }
+            match res {
+                Ok(d) {
+                    var handle = -1
+                    var holder: []DefSlot = [DefSlot{alive: true, def: d}]
+                    withZlibState(fn(st: mut &ZlibState) {
+                        let ds = pop(mut &holder)
+                        if len(st.defFree) > 0 {
+                            handle = pop(mut &st.defFree)
+                            st.deflaters[handle] = ds
+                        } else {
+                            handle = len(st.deflaters)
+                            append(mut &st.deflaters, ds)
+                        }
+                    })
+                    return node_bridge.valInt(i32(handle))
+                }
+                Err(e) { return node_bridge.throwErr(vm, &e.toStr()) }
+            }
+        } else {
+            let res = if kind == KIND_GUNZIP { zlib.newGunzip() }
+                      else if kind == KIND_INFLATE { zlib.newZlibDecompressor() }
+                      else if kind == KIND_INFLATE_RAW { zlib.newInflate() }
+                      else { zlib.newAutoDecompressor() }
+            match res {
+                Ok(inf) {
+                    var handle = -1
+                    var holder: []InfSlot = [InfSlot{alive: true, inf: inf}]
+                    withZlibState(fn(st: mut &ZlibState) {
+                        let ins = pop(mut &holder)
+                        if len(st.infFree) > 0 {
+                            handle = pop(mut &st.infFree)
+                            st.inflaters[handle] = ins
+                        } else {
+                            handle = len(st.inflaters)
+                            append(mut &st.inflaters, ins)
+                        }
+                    })
+                    return node_bridge.valInt(i32((1 << 29) | handle))
+                }
+                Err(e) { return node_bridge.throwErr(vm, &e.toStr()) }
+            }
+        }
+    }
+
+    if hostId == node_env.NHF_ZLIB_STREAM_WRITE {
+        if len(args) < 2 { return node_buffer.makeBufferZeroed(vm, 0) }
+        let rawH = int(node_bridge.toI32(vm, args[0]))
+        let isInf = (rawH & (1 << 29)) != 0
+        let slot = rawH & ((1 << 29) - 1)
+        match readInputStr(vm, args[1]) {
+            Some(chunk) {
+                var out = ""
+                var errMsg = ""
+                withZlibState(fn(st: mut &ZlibState) {
+                    if !isInf {
+                        if slot < 0 || slot >= len(st.deflaters) || !st.deflaters[slot].alive { errMsg = "zlib stream closed"; return }
+                        match st.deflaters[slot].def.write(&chunk) {
+                            Ok(s) { out = s }
+                            Err(e) { errMsg = e.toStr() }
+                        }
+                    } else {
+                        if slot < 0 || slot >= len(st.inflaters) || !st.inflaters[slot].alive { errMsg = "zlib stream closed"; return }
+                        match st.inflaters[slot].inf.write(&chunk) {
+                            Ok(s) { out = s }
+                            Err(e) { errMsg = e.toStr() }
+                        }
+                    }
+                })
+                if len(&errMsg) > 0 { return node_bridge.throwErr(vm, &errMsg) }
+                return strToBuffer(vm, &out)
+            }
+            None { return node_bridge.throwTypeErr(vm, "Invalid chunk") }
+        }
+    }
+
+    if hostId == node_env.NHF_ZLIB_STREAM_FLUSH {
+        if len(args) < 1 { return node_buffer.makeBufferZeroed(vm, 0) }
+        let rawH = int(node_bridge.toI32(vm, args[0]))
+        let isInf = (rawH & (1 << 29)) != 0
+        let slot = rawH & ((1 << 29) - 1)
+        if isInf { return node_buffer.makeBufferZeroed(vm, 0) }
+        var out = ""
+        var errMsg = ""
+        withZlibState(fn(st: mut &ZlibState) {
+            if slot < 0 || slot >= len(st.deflaters) || !st.deflaters[slot].alive { return }
+            match st.deflaters[slot].def.flush() {
+                Ok(s) { out = s }
+                Err(e) { errMsg = e.toStr() }
+            }
+        })
+        if len(&errMsg) > 0 { return node_bridge.throwErr(vm, &errMsg) }
+        return strToBuffer(vm, &out)
+    }
+
+    if hostId == node_env.NHF_ZLIB_STREAM_FINISH {
+        if len(args) < 1 { return node_buffer.makeBufferZeroed(vm, 0) }
+        let rawH = int(node_bridge.toI32(vm, args[0]))
+        let isInf = (rawH & (1 << 29)) != 0
+        let slot = rawH & ((1 << 29) - 1)
+        var out = ""
+        var errMsg = ""
+        withZlibState(fn(st: mut &ZlibState) {
+            if !isInf {
+                if slot < 0 || slot >= len(st.deflaters) || !st.deflaters[slot].alive { return }
+                match st.deflaters[slot].def.finish() {
+                    Ok(s) { out = s }
+                    Err(e) { errMsg = e.toStr() }
+                }
+                st.deflaters[slot].alive = false
+                append(mut &st.defFree, slot)
+            } else {
+                if slot < 0 || slot >= len(st.inflaters) || !st.inflaters[slot].alive { return }
+                match st.inflaters[slot].inf.finish() {
+                    Ok(_) {}
+                    Err(e) { errMsg = e.toStr() }
+                }
+                st.inflaters[slot].alive = false
+                append(mut &st.infFree, slot)
+            }
+        })
+        if len(&errMsg) > 0 { return node_bridge.throwErr(vm, &errMsg) }
+        return strToBuffer(vm, &out)
+    }
+
+    if hostId == node_env.NHF_ZLIB_STREAM_CLOSE {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let rawH = int(node_bridge.toI32(vm, args[0]))
+        let isInf = (rawH & (1 << 29)) != 0
+        let slot = rawH & ((1 << 29) - 1)
+        withZlibState(fn(st: mut &ZlibState) {
+            if !isInf {
+                if slot >= 0 && slot < len(st.deflaters) && st.deflaters[slot].alive {
+                    st.deflaters[slot].alive = false
+                    append(mut &st.defFree, slot)
+                }
+            } else {
+                if slot >= 0 && slot < len(st.inflaters) && st.inflaters[slot].alive {
+                    st.inflaters[slot].alive = false
+                    append(mut &st.infFree, slot)
+                }
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    // crc32(data, value?) -> uint32
+    if hostId == node_env.NHF_ZLIB_CRC32 {
+        if len(args) < 1 { return node_bridge.throwTypeErr(vm, "Missing data argument") }
+        let seed = if len(args) >= 2 && !node_bridge.isUndef(args[1]) {
+            u32(int(node_bridge.toI32(vm, args[1])) & 0xFFFFFFFF)
+        } else { u32(0) }
+        match readInputStr(vm, args[0]) {
+            Some(data) {
+                let c = zlib.crc32More(seed, &data)
+                return node_bridge.valNum(float(int(c) & 0xFFFFFFFF))
+            }
+            None { return node_bridge.throwTypeErr(vm, "The \"data\" argument must be of type string or Buffer/TypedArray") }
+        }
+    }
+
+    return node_bridge.JS_UNDEF
+}
+
+// ---------------------------------------------------------------- Lazy JS Wrapper
+
+fn buildRawZlibObj(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    let off = node_bridge.newPlainObj(vm)
+    let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(off))
+    let l = node_bridge.asIdx(node_bridge.tempRootAt(vm, rm))
+    node_bridge.installHostMethod(vm, l, "compress", node_env.NHF_ZLIB_COMPRESS)
+    node_bridge.installHostMethod(vm, l, "decompress", node_env.NHF_ZLIB_DECOMPRESS)
+    node_bridge.installHostMethod(vm, l, "streamNew", node_env.NHF_ZLIB_STREAM_NEW)
+    node_bridge.installHostMethod(vm, l, "streamWrite", node_env.NHF_ZLIB_STREAM_WRITE)
+    node_bridge.installHostMethod(vm, l, "streamFlush", node_env.NHF_ZLIB_STREAM_FLUSH)
+    node_bridge.installHostMethod(vm, l, "streamFinish", node_env.NHF_ZLIB_STREAM_FINISH)
+    node_bridge.installHostMethod(vm, l, "streamClose", node_env.NHF_ZLIB_STREAM_CLOSE)
+    node_bridge.installHostMethod(vm, l, "crc32", node_env.NHF_ZLIB_CRC32)
+    let out = node_bridge.tempRootAt(vm, rm)
+    node_bridge.popTempRootsTo(vm, rm)
+    return out
+}
+
+fn zlibJsWrapperSource(): str {
+    var L: []str = [
+        "(function(raw, streamMod) {",
+        "'use strict';",
+        "var Transform = streamMod.Transform;",
+        "var constants = {",
+        "  Z_NO_FLUSH: 0,",
+        "  Z_PARTIAL_FLUSH: 1,",
+        "  Z_SYNC_FLUSH: 2,",
+        "  Z_FULL_FLUSH: 3,",
+        "  Z_FINISH: 4,",
+        "  Z_BLOCK: 5,",
+        "  Z_OK: 0,",
+        "  Z_STREAM_END: 1,",
+        "  Z_NEED_DICT: 2,",
+        "  Z_ERRNO: -1,",
+        "  Z_STREAM_ERROR: -2,",
+        "  Z_DATA_ERROR: -3,",
+        "  Z_MEM_ERROR: -4,",
+        "  Z_BUF_ERROR: -5,",
+        "  Z_VERSION_ERROR: -6,",
+        "  Z_NO_COMPRESSION: 0,",
+        "  Z_BEST_SPEED: 1,",
+        "  Z_BEST_COMPRESSION: 9,",
+        "  Z_DEFAULT_COMPRESSION: -1,",
+        "  Z_FILTERED: 1,",
+        "  Z_HUFFMAN_ONLY: 2,",
+        "  Z_RLE: 3,",
+        "  Z_FIXED: 4,",
+        "  Z_DEFAULT_STRATEGY: 0,",
+        "  Z_DEFAULT_WINDOWBITS: 15,",
+        "  Z_DEFAULT_MEMLEVEL: 8,",
+        "  Z_DEFAULT_CHUNK: 16384",
+        "};",
+        "",
+        "function makeAsyncFn(syncFn) {",
+        "  return function(buf, opts, cb) {",
+        "    if (typeof opts === 'function') { cb = opts; opts = undefined; }",
+        "    process.nextTick(function() {",
+        "      try { cb(null, syncFn(buf, opts)); }",
+        "      catch (e) { cb(e); }",
+        "    });",
+        "  };",
+        "}",
+        "",
+        "function gzipSync(buf, opts) { return raw.compress(0, buf, opts && opts.level); }",
+        "function deflateSync(buf, opts) { return raw.compress(1, buf, opts && opts.level); }",
+        "function deflateRawSync(buf, opts) { return raw.compress(2, buf, opts && opts.level); }",
+        "function gunzipSync(buf, opts) { return raw.decompress(0, buf); }",
+        "function inflateSync(buf, opts) { return raw.decompress(1, buf); }",
+        "function inflateRawSync(buf, opts) { return raw.decompress(2, buf); }",
+        "function unzipSync(buf, opts) { return raw.decompress(3, buf); }",
+        "",
+        "class ZlibStream extends Transform {",
+        "  constructor(kind, opts) {",
+        "    super(opts);",
+        "    var level = (opts && opts.level !== undefined) ? opts.level : -1;",
+        "    this._zhandle = raw.streamNew(kind, level);",
+        "    this._zclosed = false;",
+        "  }",
+        "  _transform(chunk, enc, cb) {",
+        "    if (this._zclosed) { cb(new Error('zlib stream closed')); return; }",
+        "    try {",
+        "      var out = raw.streamWrite(this._zhandle, chunk);",
+        "      if (out && out.byteLength > 0) this.push(out);",
+        "      cb();",
+        "    } catch (e) { cb(e); }",
+        "  }",
+        "  _flush(cb) {",
+        "    if (this._zclosed) { cb(); return; }",
+        "    try {",
+        "      var out = raw.streamFinish(this._zhandle);",
+        "      this._zclosed = true;",
+        "      if (out && out.byteLength > 0) this.push(out);",
+        "      cb();",
+        "    } catch (e) { this._zclosed = true; cb(e); }",
+        "  }",
+        "  _destroy(err, cb) {",
+        "    if (!this._zclosed) {",
+        "      this._zclosed = true;",
+        "      raw.streamClose(this._zhandle);",
+        "    }",
+        "    cb(err);",
+        "  }",
+        "  flush(kind, cb) {",
+        "    if (typeof kind === 'function') cb = kind;",
+        "    try {",
+        "      var out = raw.streamFlush(this._zhandle);",
+        "      if (out && out.byteLength > 0) this.push(out);",
+        "      if (typeof cb === 'function') process.nextTick(cb);",
+        "    } catch (e) { if (typeof cb === 'function') process.nextTick(function() { cb(e); }); }",
+        "  }",
+        "  close(cb) { this.destroy(); if (typeof cb === 'function') process.nextTick(cb); }",
+        "}",
+        "",
+        "class Gzip extends ZlibStream { constructor(opts) { super(0, opts); } }",
+        "class Gunzip extends ZlibStream { constructor(opts) { super(1, opts); } }",
+        "class Deflate extends ZlibStream { constructor(opts) { super(2, opts); } }",
+        "class Inflate extends ZlibStream { constructor(opts) { super(3, opts); } }",
+        "class DeflateRaw extends ZlibStream { constructor(opts) { super(4, opts); } }",
+        "class InflateRaw extends ZlibStream { constructor(opts) { super(5, opts); } }",
+        "class Unzip extends ZlibStream { constructor(opts) { super(6, opts); } }",
+        "",
+        "var mod = {",
+        "  constants: constants,",
+        "  gzipSync: gzipSync,",
+        "  gunzipSync: gunzipSync,",
+        "  deflateSync: deflateSync,",
+        "  inflateSync: inflateSync,",
+        "  deflateRawSync: deflateRawSync,",
+        "  inflateRawSync: inflateRawSync,",
+        "  unzipSync: unzipSync,",
+        "  gzip: makeAsyncFn(gzipSync),",
+        "  gunzip: makeAsyncFn(gunzipSync),",
+        "  deflate: makeAsyncFn(deflateSync),",
+        "  inflate: makeAsyncFn(inflateSync),",
+        "  deflateRaw: makeAsyncFn(deflateRawSync),",
+        "  inflateRaw: makeAsyncFn(inflateRawSync),",
+        "  unzip: makeAsyncFn(unzipSync),",
+        "  createGzip: function(opts) { return new Gzip(opts); },",
+        "  createGunzip: function(opts) { return new Gunzip(opts); },",
+        "  createDeflate: function(opts) { return new Deflate(opts); },",
+        "  createInflate: function(opts) { return new Inflate(opts); },",
+        "  createDeflateRaw: function(opts) { return new DeflateRaw(opts); },",
+        "  createInflateRaw: function(opts) { return new InflateRaw(opts); },",
+        "  createUnzip: function(opts) { return new Unzip(opts); },",
+        "  Gzip: Gzip, Gunzip: Gunzip, Deflate: Deflate, Inflate: Inflate,",
+        "  DeflateRaw: DeflateRaw, InflateRaw: InflateRaw, Unzip: Unzip,",
+        "  crc32: function(data, value) { return raw.crc32(data, value); }",
+        "};",
+        "for (var k in constants) mod[k] = constants[k];",
+        "mod.default = mod;",
+        "return mod;",
+        "})"
+    ]
+    return strings.join(&L, "\n")
+}
+
+pub fn ensureZlibModule(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    let key = "cjs:zlib"
+    var hid = -1
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 { return }
+        match slot[0].builtinMods.get(&key) { Some(id) { hid = id } None {} }
+    })
+    if hid >= 0 { return node_env.getEnvHandle(hid) }
+
+    let rawV = buildRawZlibObj(vm)
+    let rmRaw = node_bridge.pushTempRoot(vm, rawV)
+    let stMod = node_stream.ensureStreamModule(vm)
+    let rmSt = node_bridge.pushTempRoot(vm, stMod)
+
+    let src = zlibJsWrapperSource()
+    var factory = node_bridge.JS_UNDEF
+    match node_bridge.compileEvalExpr(vm, &src, "node:zlib") {
+        Ok(f) { factory = f }
+        Err(msg) {
+            node_bridge.popTempRootsTo(vm, rmRaw)
+            return node_bridge.throwErr(vm, "node:zlib init failed: " + msg)
+        }
+    }
+    let rmF = node_bridge.pushTempRoot(vm, factory)
+    var callArgs: []node_bridge.JsVal = [
+        node_bridge.tempRootAt(vm, rmRaw),
+        node_bridge.tempRootAt(vm, rmSt)
+    ]
+    var modVal = node_bridge.JS_UNDEF
+    match node_bridge.callVal(vm, node_bridge.tempRootAt(vm, rmF), node_bridge.JS_UNDEF, &callArgs) {
+        Ok(v) { modVal = v }
+        Err(msg) {
+            node_bridge.popTempRootsTo(vm, rmRaw)
+            return node_bridge.throwErr(vm, "node:zlib init failed: " + msg)
+        }
+    }
+    let rmM = node_bridge.pushTempRoot(vm, modVal)
+    let newHid = node_env.allocEnvHandle(node_bridge.tempRootAt(vm, rmM))
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { slot[0].builtinMods.put(key.clone(), newHid) }
+    })
+    let out = node_bridge.tempRootAt(vm, rmM)
+    node_bridge.popTempRootsTo(vm, rmRaw)
+    return out
+}

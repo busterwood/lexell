@@ -14,94 +14,477 @@
 import "task"
 import "./node_bridge"
 import "./node_env"
+import "./node_buffer"
 
 extern "c" fn cReadWatchLoop(fd: int, buf: mut &[byte], n: int): int as "lxl_read"
+extern "c" fn cLoopEpollWait(epfd: i32, evs: mut &[byte], maxev: i32, timeoutMs: i32): i32 as "epoll_wait"
+extern "c" fn cLoopNetRead(fd: int, buf: mut &[byte], n: int): int as "lxllib_net_read"
+extern "c" fn cLoopProcWrite(fd: int, buf: &[byte], n: int): int as "lxllib_proc_write"
+extern "c" fn cLoopNetClose(fd: int) as "lxllib_net_close"
+extern "c" fn cLoopCloseFd(fd: i32): i32 as "close"
+extern "c" fn cLoopProcReap(pid: int, block: int, status: mut &int): int as "lxllib_proc_reap"
 
-fn readU32LeLoop(buf: &[byte], off: int): int {
-    return int(buf[off]) | (int(buf[off + 1]) << 8) | (int(buf[off + 2]) << 16) | (int(buf[off + 3]) << 24)
+const LOOP_EAGAIN: int = 11
+const LOOP_EINTR: int  = 4
+
+fn loopSigNumToName(sig: int): str {
+    if sig == 1 { return "SIGHUP" }
+    if sig == 2 { return "SIGINT" }
+    if sig == 3 { return "SIGQUIT" }
+    if sig == 4 { return "SIGILL" }
+    if sig == 5 { return "SIGTRAP" }
+    if sig == 6 { return "SIGABRT" }
+    if sig == 7 { return "SIGBUS" }
+    if sig == 8 { return "SIGFPE" }
+    if sig == 9 { return "SIGKILL" }
+    if sig == 10 { return "SIGUSR1" }
+    if sig == 11 { return "SIGSEGV" }
+    if sig == 12 { return "SIGUSR2" }
+    if sig == 13 { return "SIGPIPE" }
+    if sig == 14 { return "SIGALRM" }
+    if sig == 15 { return "SIGTERM" }
+    if sig == 17 { return "SIGCHLD" }
+    if sig == 18 { return "SIGCONT" }
+    if sig == 19 { return "SIGSTOP" }
+    return "SIG" + intToStr(sig)
 }
 
-fn pollFsWatchers(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit): Result[bool, str] {
-    var hasAny = false
-    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
-        if len(slot) > 0 && len(slot[0].watchers) > 0 { hasAny = true }
-    })
-    if !hasAny { return Ok(false) }
+fn readU64LeLoop(buf: &[byte], off: int): int {
+    var d = u64(0)
+    for i in 0..8 {
+        d = d | (u64(buf[off + i]) << (i * 8))
+    }
+    return int(d)
+}
 
-    var firedAny = false
-    var firstErr = ""
-    var hasErr = false
-    var wCount = 0
+fn maybeFreeChildSlot(env: mut &node_env.NodeEnv, idx: int) {
+    if idx < 0 || idx >= len(env.childProcs) { return }
+    if !env.childProcs[idx].alive || !env.childProcs[idx].exited || !env.childProcs[idx].stdoutClosed || !env.childProcs[idx].stderrClosed { return }
+    if env.childProcs[idx].stdinFd >= 0 {
+        let sfd = env.childProcs[idx].stdinFd
+        env.epollDel(sfd)
+        cLoopNetClose(sfd)
+        env.childProcs[idx].stdinFd = -1
+    }
+    if env.childProcs[idx].pidfd >= 0 {
+        let pfd = env.childProcs[idx].pidfd
+        env.epollDel(pfd)
+        let _c = cLoopCloseFd(i32(pfd))
+        env.childProcs[idx].pidfd = -1
+    }
+    if env.childProcs[idx].onStdoutHandle >= 0 { let h = env.childProcs[idx].onStdoutHandle; env.freeHandle(h); env.childProcs[idx].onStdoutHandle = -1 }
+    if env.childProcs[idx].onStderrHandle >= 0 { let h = env.childProcs[idx].onStderrHandle; env.freeHandle(h); env.childProcs[idx].onStderrHandle = -1 }
+    if env.childProcs[idx].onExitHandle >= 0 { let h = env.childProcs[idx].onExitHandle; env.freeHandle(h); env.childProcs[idx].onExitHandle = -1 }
+    if env.childProcs[idx].onDrainHandle >= 0 { let h = env.childProcs[idx].onDrainHandle; env.freeHandle(h); env.childProcs[idx].onDrainHandle = -1 }
+    env.childProcs[idx].stdinBuf = []
+    env.childProcs[idx].stdinOff = 0
+    if env.childProcs[idx].hasRef {
+        env.childProcs[idx].hasRef = false
+        if env.refIoHandles > 0 { env.refIoHandles -= 1 }
+    }
+    if env.activeIoHandles > 0 { env.activeIoHandles -= 1 }
+    env.childProcs[idx].isClosed = true
+    env.childProcs[idx].alive = false
+}
+
+fn dispatchChildPipeRead(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit, packedSlot: int): Result[bool, str] {
+    let idx = packedSlot >> 1
+    let isErr = (packedSlot & 1) != 0
+    var fd = -1
+    var cbV = node_bridge.JS_UNDEF
     node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
-        if len(slot) > 0 { wCount = len(slot[0].watchers) }
+        if len(slot) == 0 || idx < 0 || idx >= len(slot[0].childProcs) { return }
+        let cp = &slot[0].childProcs[idx]
+        if !cp.alive { return }
+        if isErr {
+            fd = cp.stderrFd
+            if cp.onStderrHandle >= 0 { cbV = slot[0].getHandle(cp.onStderrHandle) }
+        } else {
+            fd = cp.stdoutFd
+            if cp.onStdoutHandle >= 0 { cbV = slot[0].getHandle(cp.onStdoutHandle) }
+        }
     })
-    var buf = array(4096, byte(0))
-    for wi in 0..wCount {
-        var fd = -1
-        var cbV = node_bridge.JS_UNDEF
-        var fallbackName = ""
-        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
-            if len(slot) == 0 || wi >= len(slot[0].watchers) { return }
-            let w = &slot[0].watchers[wi]
-            if w.alive && w.fd >= 0 {
-                fd = w.fd
-                if w.cbHandle >= 0 { cbV = slot[0].getHandle(w.cbHandle) }
-                fallbackName = w.path.clone()
-            }
-        })
-        if fd < 0 { continue }
-        while true {
-            let n = cReadWatchLoop(fd, mut &buf, len(&buf))
-            if n <= 0 { break }
-            var off = 0
-            while off + 16 <= n {
-                let mask = readU32LeLoop(&buf, off + 4)
-                let nameLen = readU32LeLoop(&buf, off + 12)
-                var fname = ""
-                if nameLen > 0 && off + 16 + nameLen <= n {
-                    var end = off + 16
-                    let lim = off + 16 + nameLen
-                    while end < lim && buf[end] != byte(0) { end += 1 }
-                    if end > off + 16 { fname = strFromBytes(&buf[off + 16..end]) }
-                } else {
-                    var lastSlash = -1
-                    for j in 0..len(&fallbackName) {
-                        if strByte(&fallbackName, j) == byte('/') { lastSlash = j }
-                    }
-                    fname = if lastSlash >= 0 { fallbackName[lastSlash + 1..len(&fallbackName)].clone() } else { fallbackName.clone() }
-                }
-                off += 16 + nameLen
-                // IN_CREATE(256)|IN_DELETE(512)|IN_DELETE_SELF(1024)|IN_MOVE_SELF(2048)|IN_MOVED_FROM(64)|IN_MOVED_TO(128)
-                let evType = if (mask & 4032) != 0 { "rename" } else { "change" }
-                if node_bridge.isCallable(vm, cbV) {
-                    firedAny = true
-                    let rmCb = node_bridge.pushTempRoot(vm, cbV)
-                    let evV = node_bridge.newStr(vm, evType)
-                    let rmEv = node_bridge.pushTempRoot(vm, evV)
-                    let fnV = node_bridge.newStrOwned(vm, fname)
-                    var callArgs: []node_bridge.JsVal = [node_bridge.tempRootAt(vm, rmEv), fnV]
-                    node_bridge.clearExc(vm)
-                    let res = node_bridge.callFn(vm, useJit, jit, node_bridge.tempRootAt(vm, rmCb), node_bridge.JS_UNDEF, &callArgs)
-                    node_bridge.popTempRootsTo(vm, rmCb)
-                    match res {
-                        Ok(_) {}
-                        Err(msg) {
-                            if !envIsExiting() {
-                                match handleUncaughtError(vm, useJit, jit, &msg) {
-                                    Ok(_) {}
-                                    Err(e) { firstErr = e; hasErr = true; break }
-                                }
+    if fd < 0 { return Ok(false) }
+
+    var fired = false
+    var buf = array(65536, byte(0))
+    let rmCb = node_bridge.pushTempRoot(vm, cbV)
+    while true {
+        let n = cLoopNetRead(fd, mut &buf, len(&buf))
+        if n > 0 {
+            fired = true
+            let liveCb = node_bridge.tempRootAt(vm, rmCb)
+            if node_bridge.isCallable(vm, liveCb) {
+                var chunk = array(n, byte(0))
+                node_bridge.memcpyAddr(node_bridge.bytesAddr(&chunk), node_bridge.bytesAddr(&buf), n)
+                let bv = node_buffer.makeBufferFromBytes(vm, &chunk)
+                var callArgs: []node_bridge.JsVal = [bv]
+                node_bridge.clearExc(vm)
+                match node_bridge.callFn(vm, useJit, jit, node_bridge.tempRootAt(vm, rmCb), node_bridge.JS_UNDEF, &callArgs) {
+                    Ok(_) {}
+                    Err(msg) {
+                        if !envIsExiting() {
+                            match handleUncaughtError(vm, useJit, jit, &msg) {
+                                Ok(_) {}
+                                Err(e) { node_bridge.popTempRootsTo(vm, rmCb); return Err(e) }
                             }
                         }
                     }
                 }
             }
-            if hasErr || envIsExiting() { break }
+        } else if n == 0 {
+            fired = true
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) == 0 || idx < 0 || idx >= len(slot[0].childProcs) { return }
+                if isErr {
+                    if slot[0].childProcs[idx].stderrFd >= 0 {
+                        let efd = slot[0].childProcs[idx].stderrFd
+                        slot[0].epollDel(efd)
+                        cLoopNetClose(efd)
+                        slot[0].childProcs[idx].stderrFd = -1
+                    }
+                    slot[0].childProcs[idx].stderrClosed = true
+                } else {
+                    if slot[0].childProcs[idx].stdoutFd >= 0 {
+                        let ofd = slot[0].childProcs[idx].stdoutFd
+                        slot[0].epollDel(ofd)
+                        cLoopNetClose(ofd)
+                        slot[0].childProcs[idx].stdoutFd = -1
+                    }
+                    slot[0].childProcs[idx].stdoutClosed = true
+                }
+            })
+            let liveCb = node_bridge.tempRootAt(vm, rmCb)
+            if node_bridge.isCallable(vm, liveCb) {
+                var callArgs: []node_bridge.JsVal = [node_bridge.JS_NULL]
+                node_bridge.clearExc(vm)
+                match node_bridge.callFn(vm, useJit, jit, liveCb, node_bridge.JS_UNDEF, &callArgs) {
+                    Ok(_) {}
+                    Err(msg) {
+                        if !envIsExiting() {
+                            match handleUncaughtError(vm, useJit, jit, &msg) {
+                                Ok(_) {}
+                                Err(e) { node_bridge.popTempRootsTo(vm, rmCb); return Err(e) }
+                            }
+                        }
+                    }
+                }
+            }
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) > 0 { maybeFreeChildSlot(mut &slot[0], idx) }
+            })
+            break
+        } else if n == -LOOP_EAGAIN {
+            break
+        } else if n != -LOOP_EINTR {
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) == 0 || idx < 0 || idx >= len(slot[0].childProcs) { return }
+                if isErr {
+                    if slot[0].childProcs[idx].stderrFd >= 0 {
+                        let efd = slot[0].childProcs[idx].stderrFd
+                        slot[0].epollDel(efd)
+                        cLoopNetClose(efd)
+                        slot[0].childProcs[idx].stderrFd = -1
+                    }
+                    slot[0].childProcs[idx].stderrClosed = true
+                } else {
+                    if slot[0].childProcs[idx].stdoutFd >= 0 {
+                        let ofd = slot[0].childProcs[idx].stdoutFd
+                        slot[0].epollDel(ofd)
+                        cLoopNetClose(ofd)
+                        slot[0].childProcs[idx].stdoutFd = -1
+                    }
+                    slot[0].childProcs[idx].stdoutClosed = true
+                }
+                maybeFreeChildSlot(mut &slot[0], idx)
+            })
+            break
         }
-        if hasErr || envIsExiting() { break }
     }
-    if hasErr { return Err(firstErr) }
+    node_bridge.popTempRootsTo(vm, rmCb)
+    return Ok(fired)
+}
+
+fn dispatchChildPipeWrite(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit, idx: int): Result[bool, str] {
+    var shouldDrain = false
+    var drainCb = node_bridge.JS_UNDEF
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 || idx < 0 || idx >= len(slot[0].childProcs) { return }
+        if !slot[0].childProcs[idx].alive || slot[0].childProcs[idx].stdinFd < 0 { return }
+        while slot[0].childProcs[idx].stdinOff < len(&slot[0].childProcs[idx].stdinBuf) {
+            let off = slot[0].childProcs[idx].stdinOff
+            let rem = len(&slot[0].childProcs[idx].stdinBuf) - off
+            var slice = array(rem, byte(0))
+            node_bridge.memcpyAddr(node_bridge.bytesAddr(&slice), node_bridge.bytesAddr(&slot[0].childProcs[idx].stdinBuf) + off, rem)
+            let w = cLoopProcWrite(slot[0].childProcs[idx].stdinFd, &slice, rem)
+            if w > 0 {
+                slot[0].childProcs[idx].stdinOff += w
+            } else if w == -LOOP_EAGAIN {
+                return
+            } else if w != -LOOP_EINTR {
+                let sfd = slot[0].childProcs[idx].stdinFd
+                slot[0].epollDel(sfd)
+                cLoopNetClose(sfd)
+                slot[0].childProcs[idx].stdinFd = -1
+                slot[0].childProcs[idx].stdinBuf = []
+                slot[0].childProcs[idx].stdinOff = 0
+                shouldDrain = true
+                if slot[0].childProcs[idx].onDrainHandle >= 0 { drainCb = slot[0].getHandle(slot[0].childProcs[idx].onDrainHandle) }
+                return
+            }
+        }
+        let sfd = slot[0].childProcs[idx].stdinFd
+        slot[0].epollDel(sfd)
+        slot[0].childProcs[idx].stdinBuf = []
+        slot[0].childProcs[idx].stdinOff = 0
+        if slot[0].childProcs[idx].stdinEndPending {
+            cLoopNetClose(sfd)
+            slot[0].childProcs[idx].stdinFd = -1
+            slot[0].childProcs[idx].stdinEndPending = false
+        }
+        shouldDrain = true
+        if slot[0].childProcs[idx].onDrainHandle >= 0 { drainCb = slot[0].getHandle(slot[0].childProcs[idx].onDrainHandle) }
+    })
+    if shouldDrain && node_bridge.isCallable(vm, drainCb) {
+        var empty: []node_bridge.JsVal = []
+        node_bridge.clearExc(vm)
+        match node_bridge.callFn(vm, useJit, jit, drainCb, node_bridge.JS_UNDEF, &empty) {
+            Ok(_) {}
+            Err(msg) {
+                if !envIsExiting() { return handleUncaughtError(vm, useJit, jit, &msg) }
+            }
+        }
+        return Ok(true)
+    }
+    return Ok(shouldDrain)
+}
+
+fn dispatchChildExit(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit, idx: int): Result[bool, str] {
+    // 1. Drain any remaining stdout/stderr bytes BEFORE emitting exit/close
+    match dispatchChildPipeRead(vm, useJit, jit, (idx << 1) | 0) {
+        Ok(_) {}
+        Err(e) { return Err(e) }
+    }
+    match dispatchChildPipeRead(vm, useJit, jit, (idx << 1) | 1) {
+        Ok(_) {}
+        Err(e) { return Err(e) }
+    }
+
+    var exitCb = node_bridge.JS_UNDEF
+    var exitCode = -1
+    var sigName = ""
+    var didExit = false
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 || idx < 0 || idx >= len(slot[0].childProcs) { return }
+        if !slot[0].childProcs[idx].alive || slot[0].childProcs[idx].exited { return }
+        var status = 0
+        let r = cLoopProcReap(slot[0].childProcs[idx].pid, 0, mut &status)
+        if r <= 0 { return }
+        slot[0].childProcs[idx].exited = true
+        if slot[0].childProcs[idx].pidfd >= 0 {
+            let pfd = slot[0].childProcs[idx].pidfd
+            slot[0].epollDel(pfd)
+            let _c = cLoopCloseFd(i32(pfd))
+            slot[0].childProcs[idx].pidfd = -1
+        }
+        let termSig = status & 0x7F
+        if termSig == 0 {
+            exitCode = (status >> 8) & 0xFF
+        } else {
+            exitCode = -1
+            sigName = loopSigNumToName(termSig)
+        }
+        if slot[0].childProcs[idx].onExitHandle >= 0 { exitCb = slot[0].getHandle(slot[0].childProcs[idx].onExitHandle) }
+        didExit = true
+    })
+    if !didExit { return Ok(false) }
+
+    if node_bridge.isCallable(vm, exitCb) {
+        let rmCb = node_bridge.pushTempRoot(vm, exitCb)
+        let codeV = node_bridge.valInt(i32(exitCode))
+        let sigV = if len(&sigName) > 0 { node_bridge.newStr(vm, &sigName) } else { node_bridge.JS_NULL }
+        var callArgs: []node_bridge.JsVal = [codeV, sigV]
+        node_bridge.clearExc(vm)
+        match node_bridge.callFn(vm, useJit, jit, node_bridge.tempRootAt(vm, rmCb), node_bridge.JS_UNDEF, &callArgs) {
+            Ok(_) {}
+            Err(msg) {
+                if !envIsExiting() {
+                    match handleUncaughtError(vm, useJit, jit, &msg) {
+                        Ok(_) {}
+                        Err(e) { node_bridge.popTempRootsTo(vm, rmCb); return Err(e) }
+                    }
+                }
+            }
+        }
+        node_bridge.popTempRootsTo(vm, rmCb)
+    }
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { maybeFreeChildSlot(mut &slot[0], idx) }
+    })
+    return Ok(true)
+}
+
+fn dispatchFsWatchSlot(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit, wi: int): Result[bool, str] {
+    var fd = -1
+    var cbV = node_bridge.JS_UNDEF
+    var fallbackName = ""
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 || wi < 0 || wi >= len(slot[0].watchers) { return }
+        let w = &slot[0].watchers[wi]
+        if w.alive && w.fd >= 0 {
+            fd = w.fd
+            if w.cbHandle >= 0 { cbV = slot[0].getHandle(w.cbHandle) }
+            fallbackName = w.path.clone()
+        }
+    })
+    if fd < 0 { return Ok(false) }
+
+    var firedAny = false
+    var buf = array(4096, byte(0))
+    while true {
+        let n = cReadWatchLoop(fd, mut &buf, len(&buf))
+        if n <= 0 { break }
+        var off = 0
+        while off + 16 <= n {
+            let mask = readU32LeLoop(&buf, off + 4)
+            let nameLen = readU32LeLoop(&buf, off + 12)
+            var fname = ""
+            if nameLen > 0 && off + 16 + nameLen <= n {
+                var end = off + 16
+                let lim = off + 16 + nameLen
+                while end < lim && buf[end] != byte(0) { end += 1 }
+                if end > off + 16 { fname = strFromBytes(&buf[off + 16..end]) }
+            } else {
+                var lastSlash = -1
+                for j in 0..len(&fallbackName) {
+                    if strByte(&fallbackName, j) == byte('/') { lastSlash = j }
+                }
+                fname = if lastSlash >= 0 { fallbackName[lastSlash + 1..len(&fallbackName)].clone() } else { fallbackName.clone() }
+            }
+            off += 16 + nameLen
+            let evType = if (mask & 4032) != 0 { "rename" } else { "change" }
+            if node_bridge.isCallable(vm, cbV) {
+                firedAny = true
+                let rmCb = node_bridge.pushTempRoot(vm, cbV)
+                let evV = node_bridge.newStr(vm, evType)
+                let rmEv = node_bridge.pushTempRoot(vm, evV)
+                let fnV = node_bridge.newStrOwned(vm, fname)
+                var callArgs: []node_bridge.JsVal = [node_bridge.tempRootAt(vm, rmEv), fnV]
+                node_bridge.clearExc(vm)
+                let res = node_bridge.callFn(vm, useJit, jit, node_bridge.tempRootAt(vm, rmCb), node_bridge.JS_UNDEF, &callArgs)
+                node_bridge.popTempRootsTo(vm, rmCb)
+                match res {
+                    Ok(_) {}
+                    Err(msg) {
+                        if !envIsExiting() {
+                            match handleUncaughtError(vm, useJit, jit, &msg) {
+                                Ok(_) {}
+                                Err(e) { return Err(e) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if envIsExiting() { break }
+    }
     return Ok(firedAny)
+}
+
+fn pollEpollEvents(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit, timeoutMs: int): Result[bool, str] {
+    var ep = -1
+    var cnt = 0
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 {
+            ep = slot[0].epfd
+            cnt = slot[0].epollCount
+        }
+    })
+    if ep < 0 || cnt <= 0 { return Ok(false) }
+
+    var evBuf = array(64 * 12, byte(0))
+    let n = cLoopEpollWait(i32(ep), mut &evBuf, i32(64), i32(timeoutMs))
+    if n <= i32(0) { return Ok(false) }
+
+    var firedAny = false
+    for i in 0..int(n) {
+        let epIdx = readU64LeLoop(&evBuf, (i * 12) + 4)
+        var kind = 0
+        var slotIdx = -1
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || epIdx < 0 || epIdx >= len(slot[0].epollEntries) { return }
+            let ent = slot[0].epollEntries[epIdx]
+            if ent.alive {
+                kind = ent.kind
+                slotIdx = ent.slotIdx
+            }
+        })
+        if kind == node_env.EPOLL_KIND_FSWATCH {
+            match dispatchFsWatchSlot(vm, useJit, jit, slotIdx) {
+                Ok(f) { if f { firedAny = true } }
+                Err(e) { return Err(e) }
+            }
+        } else if kind == node_env.EPOLL_KIND_PIPE_READ {
+            match dispatchChildPipeRead(vm, useJit, jit, slotIdx) {
+                Ok(f) { if f { firedAny = true } }
+                Err(e) { return Err(e) }
+            }
+        } else if kind == node_env.EPOLL_KIND_PIPE_WRITE {
+            match dispatchChildPipeWrite(vm, useJit, jit, slotIdx) {
+                Ok(f) { if f { firedAny = true } }
+                Err(e) { return Err(e) }
+            }
+        } else if kind == node_env.EPOLL_KIND_PIDFD {
+            match dispatchChildExit(vm, useJit, jit, slotIdx) {
+                Ok(f) { if f { firedAny = true } }
+                Err(e) { return Err(e) }
+            }
+        }
+        if envIsExiting() { break }
+    }
+    return Ok(firedAny)
+}
+
+fn hasNoPidfdChild(): bool {
+    var found = false
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 { return }
+        for i in 0..len(slot[0].childProcs) {
+            if slot[0].childProcs[i].alive && !slot[0].childProcs[i].exited && slot[0].childProcs[i].pidfd < 0 {
+                found = true
+                return
+            }
+        }
+    })
+    return found
+}
+
+fn pollFallbackChildren(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit): Result[bool, str] {
+    var cCount = 0
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { cCount = len(slot[0].childProcs) }
+    })
+    var fired = false
+    for i in 0..cCount {
+        var check = false
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) > 0 && i < len(slot[0].childProcs) {
+                let cp = &slot[0].childProcs[i]
+                if cp.alive && !cp.exited && cp.pidfd < 0 { check = true }
+            }
+        })
+        if check {
+            match dispatchChildExit(vm, useJit, jit, i) {
+                Ok(f) { if f { fired = true } }
+                Err(e) { return Err(e) }
+            }
+        }
+    }
+    return Ok(fired)
+}
+
+fn readU32LeLoop(buf: &[byte], off: int): int {
+    return int(buf[off]) | (int(buf[off + 1]) << 8) | (int(buf[off + 2]) << 16) | (int(buf[off + 3]) << 24)
 }
 
 // ---------------------------------------------------------------- Binary Min-Heap on (dueNs, seq)
@@ -870,8 +1253,8 @@ pub fn runEventLoop(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge
             }
             if hasErr || envIsExiting() { break }
 
-            // 3. Async I/O completions hook (Phases 3 & 4 push into env.pendingIo + inotify watchers)
-            match pollFsWatchers(vm, useJit, jit) {
+            // 3. Async I/O completions hook (non-blocking epoll poll + pendingIo)
+            match pollEpollEvents(vm, useJit, jit, 0) {
                 Ok(fired) {
                     if fired {
                         beforeExitEmitted = false
@@ -884,6 +1267,21 @@ pub fn runEventLoop(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge
                 Err(e) { firstErr = e; hasErr = true; break }
             }
             if hasErr || envIsExiting() { break }
+            if hasNoPidfdChild() {
+                match pollFallbackChildren(vm, useJit, jit) {
+                    Ok(fired) {
+                        if fired {
+                            beforeExitEmitted = false
+                            match drainNextTicksAndMicrotasks(vm, useJit, jit) {
+                                Ok(_) {}
+                                Err(e) { firstErr = e; hasErr = true; break }
+                            }
+                        }
+                    }
+                    Err(e) { firstErr = e; hasErr = true; break }
+                }
+                if hasErr || envIsExiting() { break }
+            }
             while true {
                 var hasIo = false
                 var ioFn = node_bridge.JS_UNDEF
@@ -1029,8 +1427,37 @@ pub fn runEventLoop(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge
             }
 
             let due = earliestRefTimerDue(checkNow)
-            if due < 0 {
-                // Only ref'd I/O handles remain; wait briefly via cooperative sleep.
+            var epCnt = 0
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) > 0 && slot[0].epfd >= 0 { epCnt = slot[0].epollCount }
+            })
+            if epCnt > 0 {
+                var timeoutMs = -1
+                if due >= 0 {
+                    let waitNs = due - checkNow
+                    if waitNs <= 0 {
+                        timeoutMs = 0
+                    } else {
+                        let ms = (waitNs + 999999) / 1000000
+                        timeoutMs = if ms > 100 { 100 } else { ms }
+                    }
+                } else if hasNoPidfdChild() {
+                    timeoutMs = 10
+                }
+                match pollEpollEvents(vm, useJit, jit, timeoutMs) {
+                    Ok(fired) {
+                        if fired {
+                            beforeExitEmitted = false
+                            match drainNextTicksAndMicrotasks(vm, useJit, jit) {
+                                Ok(_) {}
+                                Err(e) { firstErr = e; hasErr = true; break }
+                            }
+                        }
+                    }
+                    Err(e) { firstErr = e; hasErr = true; break }
+                }
+                if hasErr || envIsExiting() { break }
+            } else if due < 0 {
                 let _r = task.sleep(1)
             } else {
                 let waitNs = due - checkNow

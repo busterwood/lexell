@@ -1,0 +1,957 @@
+// node_proc: Node.js `node:child_process` backed by POSIX fork/execve/pipe2/pidfd
+// via Lexell runtime `lxllib_proc_spawn` + Linux `epoll` reactor for zero-blocking async I/O.
+//
+// Supports:
+//   - spawnSync(cmd, args?, opts?)   (deadlock-free epoll multiplexing of stdin/stdout/stderr + timeout)
+//   - execSync(cmd, opts?)
+//   - execFileSync(file, args?, opts?)
+//   - spawn(cmd, args?, opts?)       (epoll-driven ChildProcess EventEmitter with Readable/Writable stdio)
+//   - exec(cmd, opts?, cb?)
+//   - execFile(file, args?, opts?, cb?)
+
+import "os"
+import "strings"
+import "./node_bridge"
+import "./node_env"
+import "./node_buffer"
+import "./node_events"
+import "./node_stream"
+import "./node_process"
+
+extern "c" fn cCpSpawn(blob: &[byte], argc: int, envc: int, modes: int, out: mut &[]int): int as "lxllib_proc_spawn"
+extern "c" fn cCpWrite(fd: int, buf: &[byte], n: int): int as "lxllib_proc_write"
+extern "c" fn cCpRead(fd: int, buf: mut &[byte], n: int): int as "lxllib_net_read"
+extern "c" fn cCpNetClose(fd: int) as "lxllib_net_close"
+extern "c" fn cCpCloseFd(fd: i32): i32 as "close"
+extern "c" fn cCpReap(pid: int, block: int, status: mut &int): int as "lxllib_proc_reap"
+extern "c" fn cCpKill(pid: int, sig: int): int as "lxllib_proc_kill"
+extern "c" fn cCpEpollCreate1(flags: i32): i32 as "epoll_create1"
+extern "c" fn cCpEpollCtl(epfd: i32, op: i32, fd: i32, ev: mut &[byte]): i32 as "epoll_ctl"
+extern "c" fn cCpEpollWait(epfd: i32, evs: mut &[byte], maxev: i32, timeoutMs: i32): i32 as "epoll_wait"
+
+const EAGAIN_VAL: int = 11
+const EINTR_VAL: int  = 4
+
+// ---------------------------------------------------------------- Signal & Error Helpers
+
+fn sigNameToNum(name: &str): int {
+    if name == "SIGHUP" { return 1 }
+    if name == "SIGINT" { return 2 }
+    if name == "SIGQUIT" { return 3 }
+    if name == "SIGILL" { return 4 }
+    if name == "SIGTRAP" { return 5 }
+    if name == "SIGABRT" { return 6 }
+    if name == "SIGBUS" { return 7 }
+    if name == "SIGFPE" { return 8 }
+    if name == "SIGKILL" { return 9 }
+    if name == "SIGUSR1" { return 10 }
+    if name == "SIGSEGV" { return 11 }
+    if name == "SIGUSR2" { return 12 }
+    if name == "SIGPIPE" { return 13 }
+    if name == "SIGALRM" { return 14 }
+    if name == "SIGTERM" { return 15 }
+    if name == "SIGCHLD" { return 17 }
+    if name == "SIGCONT" { return 18 }
+    if name == "SIGSTOP" { return 19 }
+    return 15
+}
+
+fn sigNumToName(sig: int): str {
+    if sig == 1 { return "SIGHUP" }
+    if sig == 2 { return "SIGINT" }
+    if sig == 3 { return "SIGQUIT" }
+    if sig == 4 { return "SIGILL" }
+    if sig == 5 { return "SIGTRAP" }
+    if sig == 6 { return "SIGABRT" }
+    if sig == 7 { return "SIGBUS" }
+    if sig == 8 { return "SIGFPE" }
+    if sig == 9 { return "SIGKILL" }
+    if sig == 10 { return "SIGUSR1" }
+    if sig == 11 { return "SIGSEGV" }
+    if sig == 12 { return "SIGUSR2" }
+    if sig == 13 { return "SIGPIPE" }
+    if sig == 14 { return "SIGALRM" }
+    if sig == 15 { return "SIGTERM" }
+    if sig == 17 { return "SIGCHLD" }
+    if sig == 18 { return "SIGCONT" }
+    if sig == 19 { return "SIGSTOP" }
+    return "SIG" + intToStr(sig)
+}
+
+fn errnoToStr(e: int): str {
+    if e == 2 { return "ENOENT" }
+    if e == 13 { return "EACCES" }
+    if e == 1 { return "EPERM" }
+    if e == 11 { return "EAGAIN" }
+    if e == 12 { return "ENOMEM" }
+    if e == 20 { return "ENOTDIR" }
+    if e == 22 { return "EINVAL" }
+    if e == 32 { return "EPIPE" }
+    if e == 110 { return "ETIMEDOUT" }
+    return "ERR_" + intToStr(e)
+}
+
+fn parseSignalVal(vm: mut &node_bridge.Vm, v: node_bridge.JsVal): int {
+    if node_bridge.isUndef(v) || node_bridge.isNull(v) { return 15 }
+    if node_bridge.isNumber(v) { return int(node_bridge.toI32(vm, v)) }
+    let s = node_bridge.valToStr(vm, v)
+    return sigNameToNum(&s)
+}
+
+fn appendBytesVec(dst: mut &[]byte, src: &[byte], srcLen: int) {
+    if srcLen <= 0 { return }
+    let oldLen = len(dst)
+    var out = array(oldLen + srcLen, byte(0))
+    if oldLen > 0 {
+        node_bridge.memcpyAddr(node_bridge.bytesAddr(&out), node_bridge.bytesAddr(dst), oldLen)
+    }
+    node_bridge.memcpyAddr(node_bridge.bytesAddr(&out) + oldLen, node_bridge.bytesAddr(src), srcLen)
+    dst = out
+}
+
+fn readBytesFromVal(vm: mut &node_bridge.Vm, v: node_bridge.JsVal): []byte {
+    match node_bridge.rawByteView(vm, v) {
+        Some(rv) {
+            let n = rv.byteLength
+            var out = array(n, byte(0))
+            if n > 0 {
+                node_bridge.memcpyAddr(node_bridge.bytesAddr(&out), rv.viewAddr(), n)
+            }
+            return out
+        }
+        None {}
+    }
+    if node_bridge.isStr(v) {
+        let s = node_bridge.valToStr(vm, v)
+        return strToBytes(&s)
+    }
+    return []
+}
+
+fn packEpollEv(events: u32, data: int): []byte {
+    var ev = array(12, byte(0))
+    ev[0] = byte(events & u32(0xFF))
+    ev[1] = byte((events >> 8) & u32(0xFF))
+    ev[2] = byte((events >> 16) & u32(0xFF))
+    ev[3] = byte((events >> 24) & u32(0xFF))
+    let d = u64(data)
+    for i in 0..8 {
+        ev[4 + i] = byte((d >> (i * 8)) & u64(0xFF))
+    }
+    return ev
+}
+
+fn unpackEpollData(buf: &[byte], off: int): int {
+    var d = u64(0)
+    for i in 0..8 {
+        d = d | (u64(buf[off + 4 + i]) << (i * 8))
+    }
+    return int(d)
+}
+
+fn parseEnvList(vm: mut &node_bridge.Vm, envVal: node_bridge.JsVal): []str {
+    if node_bridge.isObj(envVal) {
+        var out: []str = []
+        let keys = node_bridge.ownEnumerableKeys(vm, node_bridge.asIdx(envVal))
+        for i in 0..len(keys) {
+            let k = &keys[i]
+            let sym = node_bridge.internProp(vm, k)
+            let v = node_bridge.getProp(vm, node_bridge.asIdx(envVal), sym)
+            if node_bridge.isUndef(v) { continue }
+            append(mut &out, k.clone() + "=" + node_bridge.valToStr(vm, v))
+        }
+        return out
+    }
+    var snap: []str = []
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { snap = node_process.envSnapshot(&slot[0]) }
+    })
+    return snap
+}
+
+fn buildSpawnBlob(prog: &str, cwd: &str, args: &[]str, envList: &[]str): []byte {
+    var b = ""
+    b += prog.clone()
+    b.addByte(0)
+    b += cwd.clone()
+    b.addByte(0)
+    // fpath0, fpath1, fpath2 (empty strings)
+    b.addByte(0)
+    b.addByte(0)
+    b.addByte(0)
+    for i in 0..len(args) {
+        b += args[i].clone()
+        b.addByte(0)
+    }
+    for i in 0..len(envList) {
+        b += envList[i].clone()
+        b.addByte(0)
+    }
+    return strToBytes(&b)
+}
+
+type WaitStatus = value record {
+    exitCode: int
+    sigName: str
+    wasSig: bool
+}
+
+fn decodeWaitStatus(status: int): WaitStatus {
+    let termSig = status & 0x7F
+    if termSig == 0 {
+        return WaitStatus{exitCode: (status >> 8) & 0xFF, sigName: "", wasSig: false}
+    }
+    return WaitStatus{exitCode: -1, sigName: sigNumToName(termSig), wasSig: true}
+}
+
+fn encodeBufOrStr(vm: mut &node_bridge.Vm, bytes: &[byte], enc: &str): node_bridge.JsVal {
+    if len(enc) == 0 || enc == "buffer" {
+        return node_buffer.makeBufferFromBytes(vm, bytes)
+    }
+    let e = node_buffer.parseEncoding(enc)
+    if e < 0 { return node_buffer.makeBufferFromBytes(vm, bytes) }
+    let abOff = node_bridge.newArrayBuffer(vm, bytes)
+    match node_bridge.rawByteView(vm, node_bridge.valObj(abOff)) {
+        Some(rv) {
+            return node_bridge.newStrOwned(vm, node_buffer.encodePtrToStr(rv.data, 0, rv.byteLength, e))
+        }
+        None { return node_bridge.JS_EMPTY_STR }
+    }
+}
+
+fn parseStrArrayArg(vm: mut &node_bridge.Vm, v: node_bridge.JsVal): []str {
+    var out: []str = []
+    if !node_bridge.isArray(vm, v) { return out }
+    let ao = node_bridge.asIdx(v)
+    let n = node_bridge.arrLen(vm, ao)
+    for i in 0..n {
+        append(mut &out, node_bridge.valToStr(vm, node_bridge.arrGet(vm, ao, i)))
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- Host Dispatch
+
+pub fn dispatchProc(vm: mut &node_bridge.Vm, hostId: int, thisVal: node_bridge.JsVal, args: &[node_bridge.JsVal]): node_bridge.JsVal {
+    let _tv = thisVal
+
+    // spawnSync(cmd, argsArr, cwd, envObj, m0, m1, m2, inputBufOrUndef, timeoutMs, maxBuffer, encoding)
+    if hostId == node_env.NHF_CP_SPAWN_SYNC {
+        if len(args) < 7 { return node_bridge.throwTypeErr(vm, "spawnSync: invalid internal args") }
+        let prog = node_bridge.valToStr(vm, args[0])
+        let spawnArgs = parseStrArrayArg(vm, args[1])
+        let cwd = if node_bridge.isStr(args[2]) { node_bridge.valToStr(vm, args[2]) } else { "" }
+        let envList = parseEnvList(vm, args[3])
+        let m0 = int(node_bridge.toI32(vm, args[4]))
+        let m1 = int(node_bridge.toI32(vm, args[5]))
+        let m2 = int(node_bridge.toI32(vm, args[6]))
+        let hasInput = len(args) >= 8 && !node_bridge.isUndef(args[7]) && !node_bridge.isNull(args[7])
+        let inputBytes: []byte = if hasInput { readBytesFromVal(vm, args[7]) } else { [] }
+        let timeoutMs = if len(args) >= 9 && node_bridge.isNumber(args[8]) { int(node_bridge.toNumber(vm, args[8])) } else { 0 }
+        let maxBuffer = if len(args) >= 10 && node_bridge.isNumber(args[9]) { int(node_bridge.toNumber(vm, args[9])) } else { 1048576 }
+        let encoding = if len(args) >= 11 && node_bridge.isStr(args[10]) { node_bridge.valToStr(vm, args[10]) } else { "buffer" }
+
+        let blob = buildSpawnBlob(&prog, &cwd, &spawnArgs, &envList)
+        let modes = m0 + (m1 * 16) + (m2 * 256) + 4096
+        var fds = array(4, 0)
+        let pid = cCpSpawn(&blob, len(&spawnArgs), len(&envList), modes, mut &fds)
+
+        let resOff = node_bridge.newPlainObj(vm)
+        let rmRes = node_bridge.pushTempRoot(vm, node_bridge.valObj(resOff))
+        if pid < 0 {
+            let errCode = errnoToStr(-pid)
+            let errV = node_bridge.makeError(vm, "Error", "spawnSync " + prog + " " + errCode)
+            let rmErr = node_bridge.pushTempRoot(vm, errV)
+            let eo = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmErr))
+            let codeV = node_bridge.newStr(vm, &errCode)
+            node_bridge.setPropNamed(vm, eo, "code", codeV)
+            node_bridge.setPropNamed(vm, eo, "errno", node_bridge.valInt(i32(pid)))
+            let ro = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmRes))
+            node_bridge.setPropNamed(vm, ro, "pid", node_bridge.valInt(i32(0)))
+            node_bridge.setPropNamed(vm, ro, "error", node_bridge.tempRootAt(vm, rmErr))
+            node_bridge.setPropNamed(vm, ro, "status", node_bridge.JS_NULL)
+            node_bridge.setPropNamed(vm, ro, "signal", node_bridge.JS_NULL)
+            node_bridge.setPropNamed(vm, ro, "stdout", node_bridge.JS_NULL)
+            node_bridge.setPropNamed(vm, ro, "stderr", node_bridge.JS_NULL)
+            let out = node_bridge.tempRootAt(vm, rmRes)
+            node_bridge.popTempRootsTo(vm, rmRes)
+            return out
+        }
+
+        let pidfd = fds[0]
+        var inFd = fds[1]
+        var outFd = fds[2]
+        var errFd = fds[3]
+        var inOff = 0
+        var stdoutBytes: []byte = []
+        var stderrBytes: []byte = []
+        var timedOut = false
+        var maxBufErr = false
+
+        // Close stdin immediately if no input to send
+        if inFd >= 0 && len(&inputBytes) == 0 {
+            cCpNetClose(inFd)
+            inFd = -1
+        }
+
+        // Deadlock-free epoll multiplexing across stdin/stdout/stderr
+        let deadlineNs = if timeoutMs > 0 { node_bridge.monoNs() + (timeoutMs * 1000000) } else { 0 }
+        let ep = cCpEpollCreate1(node_env.EPOLL_CLOEXEC_FLAG)
+        if ep >= i32(0) {
+            if inFd >= 0 {
+                var ev = packEpollEv(node_env.EPOLL_OUT, 0)
+                let _a = cCpEpollCtl(ep, node_env.EPOLL_CTL_ADD, i32(inFd), mut &ev)
+            }
+            if outFd >= 0 {
+                var ev = packEpollEv(node_env.EPOLL_IN, 1)
+                let _a = cCpEpollCtl(ep, node_env.EPOLL_CTL_ADD, i32(outFd), mut &ev)
+            }
+            if errFd >= 0 {
+                var ev = packEpollEv(node_env.EPOLL_IN, 2)
+                let _a = cCpEpollCtl(ep, node_env.EPOLL_CTL_ADD, i32(errFd), mut &ev)
+            }
+            var evBuf = array(8 * 12, byte(0))
+            var tmp = array(65536, byte(0))
+            while inFd >= 0 || outFd >= 0 || errFd >= 0 {
+                var waitMs = i32(-1)
+                if timeoutMs > 0 {
+                    let rem = deadlineNs - node_bridge.monoNs()
+                    if rem <= 0 {
+                        timedOut = true
+                        let _k = cCpKill(pid, 15)
+                        break
+                    }
+                    let ms = (rem + 999999) / 1000000
+                    waitMs = i32(if ms > 100 { 100 } else { ms })
+                }
+                let n = cCpEpollWait(ep, mut &evBuf, i32(8), waitMs)
+                if n < i32(0) {
+                    continue
+                }
+                for i in 0..int(n) {
+                    let tag = unpackEpollData(&evBuf, i * 12)
+                    if tag == 0 && inFd >= 0 {
+                        let rem = len(&inputBytes) - inOff
+                        if rem > 0 {
+                            var slice = array(rem, byte(0))
+                            node_bridge.memcpyAddr(node_bridge.bytesAddr(&slice), node_bridge.bytesAddr(&inputBytes) + inOff, rem)
+                            let w = cCpWrite(inFd, &slice, rem)
+                            if w > 0 { inOff += w }
+                            else if w != -EAGAIN_VAL && w != -EINTR_VAL {
+                                var dev = array(12, byte(0))
+                                let _d = cCpEpollCtl(ep, node_env.EPOLL_CTL_DEL, i32(inFd), mut &dev)
+                                cCpNetClose(inFd)
+                                inFd = -1
+                            }
+                        }
+                        if inFd >= 0 && inOff >= len(&inputBytes) {
+                            var dev = array(12, byte(0))
+                            let _d = cCpEpollCtl(ep, node_env.EPOLL_CTL_DEL, i32(inFd), mut &dev)
+                            cCpNetClose(inFd)
+                            inFd = -1
+                        }
+                    } else if tag == 1 && outFd >= 0 {
+                        while true {
+                            let r = cCpRead(outFd, mut &tmp, len(&tmp))
+                            if r > 0 {
+                                appendBytesVec(mut &stdoutBytes, &tmp, r)
+                                if maxBuffer > 0 && len(&stdoutBytes) > maxBuffer {
+                                    maxBufErr = true
+                                    let _k = cCpKill(pid, 9)
+                                    break
+                                }
+                            } else if r == 0 {
+                                var dev = array(12, byte(0))
+                                let _d = cCpEpollCtl(ep, node_env.EPOLL_CTL_DEL, i32(outFd), mut &dev)
+                                cCpNetClose(outFd)
+                                outFd = -1
+                                break
+                            } else if r == -EAGAIN_VAL {
+                                break
+                            } else if r != -EINTR_VAL {
+                                var dev = array(12, byte(0))
+                                let _d = cCpEpollCtl(ep, node_env.EPOLL_CTL_DEL, i32(outFd), mut &dev)
+                                cCpNetClose(outFd)
+                                outFd = -1
+                                break
+                            }
+                        }
+                    } else if tag == 2 && errFd >= 0 {
+                        while true {
+                            let r = cCpRead(errFd, mut &tmp, len(&tmp))
+                            if r > 0 {
+                                appendBytesVec(mut &stderrBytes, &tmp, r)
+                                if maxBuffer > 0 && len(&stderrBytes) > maxBuffer {
+                                    maxBufErr = true
+                                    let _k = cCpKill(pid, 9)
+                                    break
+                                }
+                            } else if r == 0 {
+                                var dev = array(12, byte(0))
+                                let _d = cCpEpollCtl(ep, node_env.EPOLL_CTL_DEL, i32(errFd), mut &dev)
+                                cCpNetClose(errFd)
+                                errFd = -1
+                                break
+                            } else if r == -EAGAIN_VAL {
+                                break
+                            } else if r != -EINTR_VAL {
+                                var dev = array(12, byte(0))
+                                let _d = cCpEpollCtl(ep, node_env.EPOLL_CTL_DEL, i32(errFd), mut &dev)
+                                cCpNetClose(errFd)
+                                errFd = -1
+                                break
+                            }
+                        }
+                    }
+                    if maxBufErr { break }
+                }
+                if maxBufErr { break }
+            }
+            let _ce = cCpCloseFd(ep)
+        }
+        if inFd >= 0 { cCpNetClose(inFd) }
+        if outFd >= 0 { cCpNetClose(outFd) }
+        if errFd >= 0 { cCpNetClose(errFd) }
+        if pidfd >= 0 { let _cp = cCpCloseFd(i32(pidfd)) }
+
+        var status = 0
+        let _reaped = cCpReap(pid, 1, mut &status)
+        let dec = decodeWaitStatus(status)
+        let exitCode = dec.exitCode
+        let sigName = dec.sigName.clone()
+        let wasSig = dec.wasSig
+
+        let outV = if m1 == 1 { encodeBufOrStr(vm, &stdoutBytes, &encoding) } else { node_bridge.JS_NULL }
+        let rmOut = node_bridge.pushTempRoot(vm, outV)
+        let errBufV = if m2 == 1 { encodeBufOrStr(vm, &stderrBytes, &encoding) } else { node_bridge.JS_NULL }
+        let rmErrB = node_bridge.pushTempRoot(vm, errBufV)
+
+        let arrOff = node_bridge.newArray(vm, 3)
+        let rmArr = node_bridge.pushTempRoot(vm, node_bridge.valObj(arrOff))
+        let ao = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmArr))
+        node_bridge.arrPush(vm, ao, node_bridge.JS_NULL)
+        node_bridge.arrPush(vm, ao, node_bridge.tempRootAt(vm, rmOut))
+        node_bridge.arrPush(vm, ao, node_bridge.tempRootAt(vm, rmErrB))
+
+        let ro = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmRes))
+        node_bridge.setPropNamed(vm, ro, "pid", node_bridge.valInt(i32(pid)))
+        node_bridge.setPropNamed(vm, ro, "output", node_bridge.tempRootAt(vm, rmArr))
+        node_bridge.setPropNamed(vm, ro, "stdout", node_bridge.tempRootAt(vm, rmOut))
+        node_bridge.setPropNamed(vm, ro, "stderr", node_bridge.tempRootAt(vm, rmErrB))
+        if wasSig {
+            node_bridge.setPropNamed(vm, ro, "status", node_bridge.JS_NULL)
+            let sigV = node_bridge.newStr(vm, &sigName)
+            node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmRes)), "signal", sigV)
+        } else {
+            node_bridge.setPropNamed(vm, ro, "status", node_bridge.valInt(i32(exitCode)))
+            node_bridge.setPropNamed(vm, ro, "signal", node_bridge.JS_NULL)
+        }
+        if timedOut {
+            let errV = node_bridge.makeError(vm, "Error", "spawnSync " + prog + " ETIMEDOUT")
+            let rmEv = node_bridge.pushTempRoot(vm, errV)
+            node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmEv)), "code", node_bridge.newStr(vm, "ETIMEDOUT"))
+            node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmRes)), "error", node_bridge.tempRootAt(vm, rmEv))
+        } else if maxBufErr {
+            let errV = node_bridge.makeError(vm, "RangeError", "spawnSync " + prog + " stdout maxBuffer length exceeded")
+            let rmEv = node_bridge.pushTempRoot(vm, errV)
+            node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmEv)), "code", node_bridge.newStr(vm, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"))
+            node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmRes)), "error", node_bridge.tempRootAt(vm, rmEv))
+        }
+        let finalRes = node_bridge.tempRootAt(vm, rmRes)
+        node_bridge.popTempRootsTo(vm, rmRes)
+        return finalRes
+    }
+
+    // Async spawn: (cmd, argsArr, cwd, envObj, m0, m1, m2, onStdout, onStderr, onExit, onDrain) -> { slot, pid }
+    if hostId == node_env.NHF_CP_SPAWN {
+        if len(args) < 11 { return node_bridge.throwTypeErr(vm, "spawn: invalid internal args") }
+        let prog = node_bridge.valToStr(vm, args[0])
+        let spawnArgs = parseStrArrayArg(vm, args[1])
+        let cwd = if node_bridge.isStr(args[2]) { node_bridge.valToStr(vm, args[2]) } else { "" }
+        let envList = parseEnvList(vm, args[3])
+        let m0 = int(node_bridge.toI32(vm, args[4]))
+        let m1 = int(node_bridge.toI32(vm, args[5]))
+        let m2 = int(node_bridge.toI32(vm, args[6]))
+        let blob = buildSpawnBlob(&prog, &cwd, &spawnArgs, &envList)
+        let modes = m0 + (m1 * 16) + (m2 * 256) + 4096
+        var fds = array(4, 0)
+        let pid = cCpSpawn(&blob, len(&spawnArgs), len(&envList), modes, mut &fds)
+        if pid < 0 {
+            let errCode = errnoToStr(-pid)
+            return node_bridge.throwCodedError(vm, "Error", &errCode, "spawn " + prog + " " + errCode)
+        }
+        let rmOut = node_bridge.pushTempRoot(vm, args[7])
+        let rmErr = node_bridge.pushTempRoot(vm, args[8])
+        let rmEx = node_bridge.pushTempRoot(vm, args[9])
+        let rmDr = node_bridge.pushTempRoot(vm, args[10])
+        let outFn = node_bridge.tempRootAt(vm, rmOut)
+        let errFn = node_bridge.tempRootAt(vm, rmErr)
+        let exFn = node_bridge.tempRootAt(vm, rmEx)
+        let drFn = node_bridge.tempRootAt(vm, rmDr)
+
+        var slotIdx = -1
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            let hOut = if node_bridge.isCallable(vm, outFn) { slot[0].allocHandle(outFn) } else { -1 }
+            let hErr = if node_bridge.isCallable(vm, errFn) { slot[0].allocHandle(errFn) } else { -1 }
+            let hEx = if node_bridge.isCallable(vm, exFn) { slot[0].allocHandle(exFn) } else { -1 }
+            let hDr = if node_bridge.isCallable(vm, drFn) { slot[0].allocHandle(drFn) } else { -1 }
+            let entry = node_env.ChildProcEntry{
+                alive: true, hasRef: true, exited: false, isClosed: false,
+                pid: pid, pidfd: fds[0], stdinFd: fds[1], stdoutFd: fds[2], stderrFd: fds[3],
+                stdinBuf: [], stdinOff: 0, stdinEndPending: false,
+                stdoutClosed: fds[2] < 0, stderrClosed: fds[3] < 0,
+                onStdoutHandle: hOut, onStderrHandle: hErr, onExitHandle: hEx, onDrainHandle: hDr
+            }
+            for i in 0..len(slot[0].childProcs) {
+                if !slot[0].childProcs[i].alive {
+                    slotIdx = i
+                    break
+                }
+            }
+            if slotIdx < 0 {
+                slotIdx = len(slot[0].childProcs)
+                append(mut &slot[0].childProcs, entry)
+            } else {
+                slot[0].childProcs[slotIdx] = entry
+            }
+            slot[0].activeIoHandles += 1
+            slot[0].refIoHandles += 1
+            if fds[2] >= 0 {
+                let _ok = slot[0].epollAdd(fds[2], node_env.EPOLL_IN, node_env.EPOLL_KIND_PIPE_READ, (slotIdx << 1) | 0)
+            }
+            if fds[3] >= 0 {
+                let _ok = slot[0].epollAdd(fds[3], node_env.EPOLL_IN, node_env.EPOLL_KIND_PIPE_READ, (slotIdx << 1) | 1)
+            }
+            if fds[0] >= 0 {
+                let _ok = slot[0].epollAdd(fds[0], node_env.EPOLL_IN, node_env.EPOLL_KIND_PIDFD, slotIdx)
+            }
+        })
+        node_bridge.popTempRootsTo(vm, rmOut)
+
+        let roOff = node_bridge.newPlainObj(vm)
+        let rmRo = node_bridge.pushTempRoot(vm, node_bridge.valObj(roOff))
+        let ro = node_bridge.asIdx(node_bridge.tempRootAt(vm, rmRo))
+        node_bridge.setPropNamed(vm, ro, "slot", node_bridge.valInt(i32(slotIdx)))
+        node_bridge.setPropNamed(vm, ro, "pid", node_bridge.valInt(i32(pid)))
+        let out = node_bridge.tempRootAt(vm, rmRo)
+        node_bridge.popTempRootsTo(vm, rmRo)
+        return out
+    }
+
+    // writeStdin(slot, buf) -> bool (true if fully written, false if queued for EPOLLOUT drain)
+    if hostId == node_env.NHF_CP_WRITE_STDIN {
+        if len(args) < 2 { return node_bridge.JS_TRUE }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        let data = readBytesFromVal(vm, args[1])
+        if len(&data) == 0 { return node_bridge.JS_TRUE }
+        var flushedAll = true
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].childProcs) { return }
+            if !slot[0].childProcs[idx].alive || slot[0].childProcs[idx].stdinFd < 0 { return }
+            if len(&slot[0].childProcs[idx].stdinBuf) > slot[0].childProcs[idx].stdinOff {
+                appendBytesVec(mut &slot[0].childProcs[idx].stdinBuf, &data, len(&data))
+                flushedAll = false
+                return
+            }
+            let sfd = slot[0].childProcs[idx].stdinFd
+            let w = cCpWrite(sfd, &data, len(&data))
+            if w == len(&data) {
+                flushedAll = true
+                return
+            }
+            if w >= 0 {
+                let rem = len(&data) - w
+                var tail = array(rem, byte(0))
+                node_bridge.memcpyAddr(node_bridge.bytesAddr(&tail), node_bridge.bytesAddr(&data) + w, rem)
+                slot[0].childProcs[idx].stdinBuf = tail
+                slot[0].childProcs[idx].stdinOff = 0
+                let _ok = slot[0].epollAdd(sfd, node_env.EPOLL_OUT, node_env.EPOLL_KIND_PIPE_WRITE, idx)
+                flushedAll = false
+            } else if w == -EAGAIN_VAL || w == -EINTR_VAL {
+                var copy = array(len(&data), byte(0))
+                node_bridge.memcpyAddr(node_bridge.bytesAddr(&copy), node_bridge.bytesAddr(&data), len(&data))
+                slot[0].childProcs[idx].stdinBuf = copy
+                slot[0].childProcs[idx].stdinOff = 0
+                let _ok = slot[0].epollAdd(sfd, node_env.EPOLL_OUT, node_env.EPOLL_KIND_PIPE_WRITE, idx)
+                flushedAll = false
+            } else {
+                slot[0].epollDel(sfd)
+                cCpNetClose(sfd)
+                slot[0].childProcs[idx].stdinFd = -1
+                flushedAll = true
+            }
+        })
+        return node_bridge.valBool(flushedAll)
+    }
+
+    // closeStdin(slot)
+    if hostId == node_env.NHF_CP_CLOSE_STDIN {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].childProcs) { return }
+            if !slot[0].childProcs[idx].alive || slot[0].childProcs[idx].stdinFd < 0 { return }
+            if slot[0].childProcs[idx].stdinOff < len(&slot[0].childProcs[idx].stdinBuf) {
+                slot[0].childProcs[idx].stdinEndPending = true
+            } else {
+                let sfd = slot[0].childProcs[idx].stdinFd
+                slot[0].epollDel(sfd)
+                cCpNetClose(sfd)
+                slot[0].childProcs[idx].stdinFd = -1
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    // kill(slot, signal) -> bool
+    if hostId == node_env.NHF_CP_KILL {
+        if len(args) < 1 { return node_bridge.JS_FALSE }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        let sig = if len(args) >= 2 { parseSignalVal(vm, args[1]) } else { 15 }
+        var ok = false
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].childProcs) { return }
+            if !slot[0].childProcs[idx].alive || slot[0].childProcs[idx].exited { return }
+            if cCpKill(slot[0].childProcs[idx].pid, sig) == 0 { ok = true }
+        })
+        return node_bridge.valBool(ok)
+    }
+
+    if hostId == node_env.NHF_CP_REF {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].childProcs) { return }
+            if slot[0].childProcs[idx].alive && !slot[0].childProcs[idx].hasRef {
+                slot[0].childProcs[idx].hasRef = true
+                slot[0].refIoHandles += 1
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_CP_UNREF {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].childProcs) { return }
+            if slot[0].childProcs[idx].alive && slot[0].childProcs[idx].hasRef {
+                slot[0].childProcs[idx].hasRef = false
+                if slot[0].refIoHandles > 0 { slot[0].refIoHandles -= 1 }
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    return node_bridge.JS_UNDEF
+}
+
+// ---------------------------------------------------------------- Lazy JS Wrapper
+
+fn buildRawProcObj(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    let off = node_bridge.newPlainObj(vm)
+    let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(off))
+    let l = node_bridge.asIdx(node_bridge.tempRootAt(vm, rm))
+    node_bridge.installHostMethod(vm, l, "spawnSync", node_env.NHF_CP_SPAWN_SYNC)
+    node_bridge.installHostMethod(vm, l, "spawn", node_env.NHF_CP_SPAWN)
+    node_bridge.installHostMethod(vm, l, "writeStdin", node_env.NHF_CP_WRITE_STDIN)
+    node_bridge.installHostMethod(vm, l, "closeStdin", node_env.NHF_CP_CLOSE_STDIN)
+    node_bridge.installHostMethod(vm, l, "kill", node_env.NHF_CP_KILL)
+    node_bridge.installHostMethod(vm, l, "ref", node_env.NHF_CP_REF)
+    node_bridge.installHostMethod(vm, l, "unref", node_env.NHF_CP_UNREF)
+    let out = node_bridge.tempRootAt(vm, rm)
+    node_bridge.popTempRootsTo(vm, rm)
+    return out
+}
+
+fn procJsWrapperSource(): str {
+    var L: []str = [
+        "(function(raw, EventEmitter, streamMod, Buffer) {",
+        "'use strict';",
+        "var Readable = streamMod.Readable;",
+        "var Writable = streamMod.Writable;",
+        "function stdioMode(spec) {",
+        "  if (spec === undefined || spec === null || spec === 'pipe') return 1;",
+        "  if (spec === 'inherit') return 0;",
+        "  if (spec === 'ignore') return 2;",
+        "  return 1;",
+        "}",
+        "function parseStdio(stdio) {",
+        "  if (stdio === undefined || stdio === null || stdio === 'pipe') return [1, 1, 1];",
+        "  if (stdio === 'inherit') return [0, 0, 0];",
+        "  if (stdio === 'ignore') return [2, 2, 2];",
+        "  if (Array.isArray(stdio)) return [stdioMode(stdio[0]), stdioMode(stdio[1]), stdioMode(stdio[2])];",
+        "  return [1, 1, 1];",
+        "}",
+        "function normalizeSpawnArgs(cmd, args, opts) {",
+        "  if (args && !Array.isArray(args)) { opts = args; args = []; }",
+        "  args = args ? args.slice() : [];",
+        "  opts = opts || {};",
+        "  var spawnfile = String(cmd);",
+        "  var spawnargs = args;",
+        "  if (opts.shell) {",
+        "    var sh = typeof opts.shell === 'string' ? opts.shell : '/bin/sh';",
+        "    var fullCmd = args.length > 0 ? (spawnfile + ' ' + args.join(' ')) : spawnfile;",
+        "    spawnfile = sh;",
+        "    spawnargs = ['-c', fullCmd];",
+        "  }",
+        "  return { file: spawnfile, args: spawnargs, opts: opts };",
+        "}",
+        "",
+        "function spawnSync(cmd, args, opts) {",
+        "  var n = normalizeSpawnArgs(cmd, args, opts);",
+        "  var o = n.opts;",
+        "  var sm = parseStdio(o.stdio);",
+        "  var res = raw.spawnSync(n.file, n.args, o.cwd || '', o.env || undefined, sm[0], sm[1], sm[2], o.input, o.timeout || 0, o.maxBuffer || 1048576, o.encoding || 'buffer');",
+        "  return res;",
+        "}",
+        "",
+        "function execFileSync(file, args, opts) {",
+        "  var n = normalizeSpawnArgs(file, args, opts);",
+        "  var o = n.opts;",
+        "  var res = spawnSync(file, args, o);",
+        "  if (res.error) throw res.error;",
+        "  if (res.status !== 0) {",
+        "    var e = new Error('Command failed: ' + file + (res.stderr ? '\\n' + String(res.stderr) : ''));",
+        "    e.status = res.status;",
+        "    e.signal = res.signal;",
+        "    e.stdout = res.stdout;",
+        "    e.stderr = res.stderr;",
+        "    e.pid = res.pid;",
+        "    throw e;",
+        "  }",
+        "  return res.stdout;",
+        "}",
+        "",
+        "function execSync(command, opts) {",
+        "  opts = Object.assign({}, opts, { shell: (opts && opts.shell) || true });",
+        "  return execFileSync(command, [], opts);",
+        "}",
+        "",
+        "class ChildProcess extends EventEmitter {",
+        "  constructor(file, args, opts) {",
+        "    super();",
+        "    this.spawnfile = file;",
+        "    this.spawnargs = [file].concat(args);",
+        "    this.killed = false;",
+        "    this.exitCode = null;",
+        "    this.signalCode = null;",
+        "    this._slot = -1;",
+        "    this._exited = false;",
+        "    this._closed = false;",
+        "    var sm = parseStdio(opts.stdio);",
+        "    var self = this;",
+        "    var stdoutEnded = (sm[1] !== 1);",
+        "    var stderrEnded = (sm[2] !== 1);",
+        "    this.stdout = sm[1] === 1 ? new Readable({ read: function() {} }) : null;",
+        "    this.stderr = sm[2] === 1 ? new Readable({ read: function() {} }) : null;",
+        "    var drainCb = null;",
+        "    this.stdin = sm[0] === 1 ? new Writable({",
+        "      write: function(chunk, enc, cb) {",
+        "        if (self._slot < 0) { cb(); return; }",
+        "        var buf = Buffer.isBuffer(chunk) ? chunk : (typeof chunk === 'string' ? Buffer.from(chunk, enc || 'utf8') : chunk);",
+        "        var ok = raw.writeStdin(self._slot, buf);",
+        "        if (ok) cb();",
+        "        else drainCb = cb;",
+        "      },",
+        "      final: function(cb) {",
+        "        if (self._slot >= 0) raw.closeStdin(self._slot);",
+        "        cb();",
+        "      }",
+        "    }) : null;",
+        "    this.stdio = [this.stdin, this.stdout, this.stderr];",
+        "    function maybeClose() {",
+        "      if (self._exited && stdoutEnded && stderrEnded && !self._closed) {",
+        "        self._closed = true;",
+        "        self.emit('close', self.exitCode, self.signalCode);",
+        "      }",
+        "    }",
+        "    function onStdout(chunk) {",
+        "      if (!self.stdout) return;",
+        "      if (chunk === null) {",
+        "        if (!stdoutEnded) { stdoutEnded = true; self.stdout.push(null); maybeClose(); }",
+        "      } else {",
+        "        self.stdout.push(chunk);",
+        "      }",
+        "    }",
+        "    function onStderr(chunk) {",
+        "      if (!self.stderr) return;",
+        "      if (chunk === null) {",
+        "        if (!stderrEnded) { stderrEnded = true; self.stderr.push(null); maybeClose(); }",
+        "      } else {",
+        "        self.stderr.push(chunk);",
+        "      }",
+        "    }",
+        "    function onExit(code, signal) {",
+        "      if (self._exited) return;",
+        "      self._exited = true;",
+        "      self.exitCode = (code >= 0) ? code : null;",
+        "      self.signalCode = signal ? signal : null;",
+        "      self.emit('exit', self.exitCode, self.signalCode);",
+        "      maybeClose();",
+        "    }",
+        "    function onDrain() {",
+        "      if (drainCb) { var f = drainCb; drainCb = null; f(); }",
+        "    }",
+        "    var spawned;",
+        "    try {",
+        "      spawned = raw.spawn(file, args, opts.cwd || '', opts.env || undefined, sm[0], sm[1], sm[2], onStdout, onStderr, onExit, onDrain);",
+        "    } catch (e) {",
+        "      this.pid = undefined;",
+        "      process.nextTick(function() { self.emit('error', e); });",
+        "      return;",
+        "    }",
+        "    this._slot = spawned.slot;",
+        "    this.pid = spawned.pid;",
+        "    process.nextTick(function() { self.emit('spawn'); });",
+        "  }",
+        "  kill(signal) {",
+        "    if (this._slot < 0 || this._exited) return false;",
+        "    var ok = raw.kill(this._slot, signal !== undefined ? signal : 'SIGTERM');",
+        "    if (ok) this.killed = true;",
+        "    return ok;",
+        "  }",
+        "  ref() { if (this._slot >= 0) raw.ref(this._slot); return this; }",
+        "  unref() { if (this._slot >= 0) raw.unref(this._slot); return this; }",
+        "}",
+        "",
+        "function spawn(cmd, args, opts) {",
+        "  var n = normalizeSpawnArgs(cmd, args, opts);",
+        "  return new ChildProcess(n.file, n.args, n.opts);",
+        "}",
+        "",
+        "function execFile(file, args, opts, cb) {",
+        "  if (typeof args === 'function') { cb = args; opts = {}; args = []; }",
+        "  else if (typeof opts === 'function') { cb = opts; if (Array.isArray(args)) opts = {}; else { opts = args; args = []; } }",
+        "  else if (args && !Array.isArray(args)) { opts = args; args = []; }",
+        "  args = args || [];",
+        "  opts = opts || {};",
+        "  var enc = opts.encoding !== undefined ? opts.encoding : 'utf8';",
+        "  var maxBuf = opts.maxBuffer || 1048576;",
+        "  var child = spawn(file, args, opts);",
+        "  var outChunks = [];",
+        "  var errChunks = [];",
+        "  var outLen = 0;",
+        "  var errLen = 0;",
+        "  var done = false;",
+        "  var timer = null;",
+        "  function finish(err) {",
+        "    if (done) return;",
+        "    done = true;",
+        "    if (timer) { clearTimeout(timer); timer = null; }",
+        "    var outBuf = Buffer.concat(outChunks);",
+        "    var errBuf = Buffer.concat(errChunks);",
+        "    var stdout = (enc && enc !== 'buffer') ? outBuf.toString(enc) : outBuf;",
+        "    var stderr = (enc && enc !== 'buffer') ? errBuf.toString(enc) : errBuf;",
+        "    if (typeof cb === 'function') cb(err, stdout, stderr);",
+        "  }",
+        "  if (opts.timeout && opts.timeout > 0) {",
+        "    timer = setTimeout(function() {",
+        "      child.kill(opts.killSignal || 'SIGTERM');",
+        "      var te = new Error('Command timed out: ' + file);",
+        "      te.killed = true;",
+        "      te.code = 'ETIMEDOUT';",
+        "      finish(te);",
+        "    }, opts.timeout);",
+        "  }",
+        "  if (child.stdout) child.stdout.on('data', function(c) {",
+        "    var b = Buffer.isBuffer(c) ? c : Buffer.from(c);",
+        "    outLen += b.byteLength;",
+        "    if (outLen > maxBuf) { child.kill(opts.killSignal || 'SIGTERM'); finish(new RangeError('stdout maxBuffer length exceeded')); return; }",
+        "    outChunks.push(b);",
+        "  });",
+        "  if (child.stderr) child.stderr.on('data', function(c) {",
+        "    var b = Buffer.isBuffer(c) ? c : Buffer.from(c);",
+        "    errLen += b.byteLength;",
+        "    if (errLen > maxBuf) { child.kill(opts.killSignal || 'SIGTERM'); finish(new RangeError('stderr maxBuffer length exceeded')); return; }",
+        "    errChunks.push(b);",
+        "  });",
+        "  child.on('error', function(e) { finish(e); });",
+        "  child.on('close', function(code, signal) {",
+        "    if (code !== 0 || signal) {",
+        "      var e = new Error('Command failed: ' + file);",
+        "      e.code = code;",
+        "      e.signal = signal;",
+        "      e.killed = child.killed;",
+        "      finish(e);",
+        "    } else {",
+        "      finish(null);",
+        "    }",
+        "  });",
+        "  return child;",
+        "}",
+        "",
+        "function exec(command, opts, cb) {",
+        "  if (typeof opts === 'function') { cb = opts; opts = {}; }",
+        "  opts = Object.assign({}, opts, { shell: (opts && opts.shell) || true });",
+        "  return execFile(command, [], opts, cb);",
+        "}",
+        "",
+        "var mod = {",
+        "  ChildProcess: ChildProcess,",
+        "  spawn: spawn,",
+        "  spawnSync: spawnSync,",
+        "  exec: exec,",
+        "  execSync: execSync,",
+        "  execFile: execFile,",
+        "  execFileSync: execFileSync",
+        "};",
+        "mod.default = mod;",
+        "return mod;",
+        "})"
+    ]
+    return strings.join(&L, "\n")
+}
+
+pub fn ensureChildProcessModule(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    let key = "cjs:child_process"
+    var hid = -1
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 { return }
+        match slot[0].builtinMods.get(&key) { Some(id) { hid = id } None {} }
+    })
+    if hid >= 0 { return node_env.getEnvHandle(hid) }
+
+    let rawV = buildRawProcObj(vm)
+    let rmRaw = node_bridge.pushTempRoot(vm, rawV)
+    let eeC = node_events.ensureEventEmitter(vm)
+    let rmEe = node_bridge.pushTempRoot(vm, eeC)
+    let stMod = node_stream.ensureStreamModule(vm)
+    let rmSt = node_bridge.pushTempRoot(vm, stMod)
+    let bufC = node_buffer.ensureBuffer(vm)
+    let rmBuf = node_bridge.pushTempRoot(vm, bufC)
+
+    let src = procJsWrapperSource()
+    var factory = node_bridge.JS_UNDEF
+    match node_bridge.compileEvalExpr(vm, &src, "node:child_process") {
+        Ok(f) { factory = f }
+        Err(msg) {
+            node_bridge.popTempRootsTo(vm, rmRaw)
+            return node_bridge.throwErr(vm, "node:child_process init failed: " + msg)
+        }
+    }
+    let rmF = node_bridge.pushTempRoot(vm, factory)
+    var callArgs: []node_bridge.JsVal = [
+        node_bridge.tempRootAt(vm, rmRaw),
+        node_bridge.tempRootAt(vm, rmEe),
+        node_bridge.tempRootAt(vm, rmSt),
+        node_bridge.tempRootAt(vm, rmBuf)
+    ]
+    var modVal = node_bridge.JS_UNDEF
+    match node_bridge.callVal(vm, node_bridge.tempRootAt(vm, rmF), node_bridge.JS_UNDEF, &callArgs) {
+        Ok(v) { modVal = v }
+        Err(msg) {
+            node_bridge.popTempRootsTo(vm, rmRaw)
+            return node_bridge.throwErr(vm, "node:child_process init failed: " + msg)
+        }
+    }
+    let rmM = node_bridge.pushTempRoot(vm, modVal)
+    let newHid = node_env.allocEnvHandle(node_bridge.tempRootAt(vm, rmM))
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { slot[0].builtinMods.put(key.clone(), newHid) }
+    })
+    let out = node_bridge.tempRootAt(vm, rmM)
+    node_bridge.popTempRootsTo(vm, rmRaw)
+    return out
+}
