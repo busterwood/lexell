@@ -74,6 +74,7 @@ pub type JitStubAddrs = value record {
     pub wpFireStubAddr: int
     pub looseEqColdAddr: int
     pub t1PropColdAddr: int
+    pub t1LdPropDynAddr: int
     pub megaMethCallAddr: int
     pub t1CallMethDynAddr: int
     pub t1NativeDispAddr: int
@@ -2616,6 +2617,127 @@ fn emitT1PropColdHelper(fnTableAddr: int, ldPropColdAddr: int, domGetFastAddr: i
     return b.bytes
 }
 
+// Shared Tier-1 dynamic OP_LD_PROP_IC cold dispatcher (consolidates coldProto, coldArrOwn, coldBagDyn, dynGetter, coldProtoDyn!).
+// Cuts ~500 bytes of duplicated cold code per OP_LD_PROP_IC site across the entire engine!
+// Entry: RDX=objOff, EAX=mode (0=protoHolder, 1=arrOwn, 2=notOwn), R11D=bx*64, R8D=protoEpoch, R9D=callWin, RCX=objVal,
+//        R13=icBase, R14=cageBase, R15=TAG_INT, RBX=callerFrame.
+// Exit:  R10D=0 (clean HIT, RAX=val), R10D=1 (getter HIT, RAX=val, check exc!), R10D=2 (MISS).
+// Preserves RBX, R13, R14, R15, RSI, RDI (and RBP/R12 on R10D!=1; clears RBP/R12 on R10D==1).
+fn emitT1LdPropDynHelper(fnTableAddr: int): []byte {
+    var b = x64_v3.newBuf(768)
+    var misses: []int = []
+    b.push(x64_v3.RBP); b.push(x64_v3.R13); b.subImm(x64_v3.RSP, 40)
+    // [RSP+0]=objVal, [RSP+8]=callWin(u64), [RSP+16]=protoEpoch(u32), [RSP+24]=origR13
+    b.movStore64(x64_v3.RSP, 0, x64_v3.RCX)
+    b.mov32RR(x64_v3.R9, x64_v3.R9); b.movStore64(x64_v3.RSP, 8, x64_v3.R9)
+    b.movStore32(x64_v3.RSP, 16, x64_v3.R8)
+    b.movStore64(x64_v3.RSP, 24, x64_v3.R13)
+    b.mov32RR(x64_v3.R11, x64_v3.R11); b.addRR(x64_v3.R13, x64_v3.R11) // R13 = &ic[bx]
+
+    b.test32RR(x64_v3.RAX, x64_v3.RAX); let pNotMode0 = b.jccRel32(x64_v3.CC_NE)
+    // Mode 0: coldProto holder hit (slot == 0xFFFF -> holderOff in [R13+56], slot in [R13+60])
+    b.movLoad32(x64_v3.RDX, x64_v3.R13, 56)
+    b.cmp32Imm(x64_v3.RDX, int(js_cage.IMMIX_BASE)); append(mut &misses, b.jccRel32(x64_v3.CC_B))
+    b.movLoad32(x64_v3.RCX, x64_v3.R13, 60)
+    emitDynObjSlotAccess(mut &b, x64_v3.RDX, x64_v3.RCX, false, mut &misses)
+    let pHit0 = b.jmpRel32()
+
+    b.patchRel32(pNotMode0, b.pos())
+    b.cmp32Imm(x64_v3.RAX, 1); let pMode2 = b.jccRel32(x64_v3.CC_NE)
+    // Mode 1: coldArrOwn (array-bag own-property hit in mixed IC_FLAG_OWN)
+    b.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 0)
+    b.cmp32Imm(x64_v3.RCX, int(js_cage.SCHEMA_ARRAY)); append(mut &misses, b.jccRel32(x64_v3.CC_NE))
+    b.movLoad64Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 24)
+    append(mut &misses, emitObjTagCheck(mut &b, x64_v3.R8, x64_v3.RDX))
+    b.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 0)
+    b.or32Imm(x64_v3.RCX, int(js_val.u32BitsToI32(js_bc.IC_ARR_BAG_SHAPE_BIT)))
+    append(mut &misses, js_x64_emit.emitAvx2PicProbe(mut &b, x64_v3.RCX, x64_v3.RCX, 0, true))
+    b.cmp32Imm(x64_v3.RCX, 0xFFFF); append(mut &misses, b.jccRel32(x64_v3.CC_E))
+    emitDynObjSlotAccess(mut &b, x64_v3.RDX, x64_v3.RCX, false, mut &misses)
+    let pHit1 = b.jmpRel32()
+
+    // Mode 2: notOwn -> dispatch IC_FLAG_CLOSURE_BAG / IC_FLAG_GETTER / IC_FLAG_PROTO
+    b.patchRel32(pMode2, b.pos())
+    b.movzx16Mem(x64_v3.RCX, x64_v3.R13, 54) // flags
+    b.cmp32Imm(x64_v3.RCX, int(js_bc.IC_FLAG_CLOSURE_BAG)); let pNotBag = b.jccRel32(x64_v3.CC_NE)
+    b.movzx16Mem(x64_v3.RCX, x64_v3.R13, 32)
+    b.movImm32(x64_v3.R8, int(js_cage.SCHEMA_CLOSURE))
+    b.mov32RR(x64_v3.R9, x64_v3.RCX); b.and32Imm(x64_v3.R9, int(js_vm.IC_LD_BAG_NATIVE)); let pBNat = b.jccRel32(x64_v3.CC_E)
+    b.movImm32(x64_v3.R8, int(js_cage.SCHEMA_NATIVE_FN)); b.patchRel32(pBNat, b.pos())
+    b.mov32RR(x64_v3.R9, x64_v3.RCX); b.and32Imm(x64_v3.R9, int(js_vm.IC_LD_BAG_ARRAY)); let pBArr = b.jccRel32(x64_v3.CC_E)
+    b.movImm32(x64_v3.R8, int(js_cage.SCHEMA_ARRAY)); b.patchRel32(pBArr, b.pos())
+    b.movLoad32Sib(x64_v3.R9, x64_v3.R14, x64_v3.RDX, 1, 0)
+    b.cmp32RR(x64_v3.R9, x64_v3.R8); append(mut &misses, b.jccRel32(x64_v3.CC_NE))
+    b.movLoad64Sib(x64_v3.RDX, x64_v3.R14, x64_v3.RDX, 1, 24)
+    append(mut &misses, emitObjTagCheck(mut &b, x64_v3.RDX, x64_v3.RDX))
+    b.movLoad32(x64_v3.R8, x64_v3.R13, 0)
+    b.movLoad32Sib(x64_v3.R9, x64_v3.R14, x64_v3.RDX, 1, 0)
+    b.cmp32RR(x64_v3.R9, x64_v3.R8); append(mut &misses, b.jccRel32(x64_v3.CC_NE))
+    b.movzx16Mem(x64_v3.RCX, x64_v3.R13, 32); b.and32Imm(x64_v3.RCX, int(js_vm.IC_LD_BAG_SLOT_MASK))
+    emitDynObjSlotAccess(mut &b, x64_v3.RDX, x64_v3.RCX, false, mut &misses)
+    let pHit2 = b.jmpRel32()
+
+    // IC_FLAG_GETTER dynamic direct call
+    b.patchRel32(pNotBag, b.pos())
+    b.cmp32Imm(x64_v3.RCX, int(js_bc.IC_FLAG_GETTER)); let pNotGetter = b.jccRel32(x64_v3.CC_NE)
+    b.movLoad32(x64_v3.R8, x64_v3.RSP, 16) // protoEpoch
+    b.cmp32Mem(x64_v3.R8, x64_v3.R14, int(js_cage.CAGE_PROTO_EPOCH_OFF)); append(mut &misses, b.jccRel32(x64_v3.CC_NE))
+    b.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 0)
+    append(mut &misses, js_x64_emit.emitAvx2PicProbe(mut &b, x64_v3.RCX, x64_v3.RCX, 0, false))
+    b.cmp32Imm(x64_v3.RCX, jrt.FN_TABLE_SLOTS); append(mut &misses, b.jccRel32(x64_v3.CC_AE))
+    b.shlImm(x64_v3.RCX, 4)
+    b.movImm64(x64_v3.R10, js_val.intBitsToU64(fnTableAddr)); b.addRR(x64_v3.R10, x64_v3.RCX)
+    b.movLoad64(x64_v3.R11, x64_v3.R10, 0); b.testRR(x64_v3.R11, x64_v3.R11); append(mut &misses, b.jccRel32(x64_v3.CC_E))
+    b.movLoad32(x64_v3.R8, x64_v3.R10, 8)
+    b.test32Imm(x64_v3.R8, 0x2FFFF); append(mut &misses, b.jccRel32(x64_v3.CC_NE)) // arity==0 && !isGenerator
+    b.movLoad64(x64_v3.R9, x64_v3.RSP, 8) // callWin
+    b.leaSib(x64_v3.R10, x64_v3.RBX, x64_v3.R9, 1, 256)
+    b.movLoad64(x64_v3.RCX, x64_v3.R14, int(js_cage.CAGE_STACK_LIM_OFF))
+    b.cmpRR(x64_v3.R10, x64_v3.RCX); append(mut &misses, b.jccRel32(x64_v3.CC_AE))
+    b.movLoad64(x64_v3.R8, x64_v3.R13, 56); b.testRR(x64_v3.R8, x64_v3.R8); append(mut &misses, b.jccRel32(x64_v3.CC_E))
+    b.movImm64(x64_v3.R10, js_val.TAG_OBJ); b.orRR(x64_v3.R8, x64_v3.R10)
+    b.movStore64Sib(x64_v3.RBX, x64_v3.R9, 1, -24, x64_v3.R8)
+    b.movStore64Sib(x64_v3.RBX, x64_v3.R9, 1, -16, x64_v3.R15) // valInt(0)
+    b.movImm64(x64_v3.R10, js_val.JS_UNDEF); b.movStore64Sib(x64_v3.RBX, x64_v3.R9, 1, -8, x64_v3.R10)
+    b.movLoad64(x64_v3.R8, x64_v3.RSP, 0); b.movStore64Sib(x64_v3.RBX, x64_v3.R9, 1, 0, x64_v3.R8)
+    b.movLoad64(x64_v3.R13, x64_v3.RSP, 24) // restore orig icBase before call!
+    b.addRR(x64_v3.RBX, x64_v3.R9)
+    b.callReg(x64_v3.R11)
+    b.movLoad64(x64_v3.R9, x64_v3.RSP, 8)
+    b.subRR(x64_v3.RBX, x64_v3.R9)
+    b.movImm32(x64_v3.R10, 1)
+    b.addImm(x64_v3.RSP, 40); b.pop(x64_v3.R13); b.pop(x64_v3.RBP)
+    b.xor32RR(x64_v3.R12, x64_v3.R12); b.xor32RR(x64_v3.RBP, x64_v3.RBP); b.ret()
+
+    // IC_FLAG_PROTO dynamic probe (user-schema & Array-bag prototype property loads)
+    b.patchRel32(pNotGetter, b.pos())
+    b.cmp32Imm(x64_v3.RCX, int(js_bc.IC_FLAG_PROTO)); append(mut &misses, b.jccRel32(x64_v3.CC_NE))
+    b.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.RDX, 1, 0)
+    b.cmp32Imm(x64_v3.RCX, int(js_cage.SCHEMA_ARRAY)); let pPdNotArr = b.jccRel32(x64_v3.CC_NE)
+    b.movLoad64Sib(x64_v3.R8, x64_v3.R14, x64_v3.RDX, 1, 24)
+    append(mut &misses, emitObjTagCheck(mut &b, x64_v3.R8, x64_v3.R8))
+    b.movLoad32Sib(x64_v3.RCX, x64_v3.R14, x64_v3.R8, 1, 0)
+    b.or32Imm(x64_v3.RCX, int(js_val.u32BitsToI32(js_bc.IC_ARR_BAG_SHAPE_BIT)))
+    b.patchRel32(pPdNotArr, b.pos())
+    append(mut &misses, js_x64_emit.emitAvx2PicProbe(mut &b, x64_v3.RCX, x64_v3.RCX, 0, false))
+    b.movLoad32(x64_v3.RDX, x64_v3.R13, 56)
+    b.cmp32Imm(x64_v3.RDX, int(js_cage.IMMIX_BASE)); append(mut &misses, b.jccRel32(x64_v3.CC_B))
+    b.movLoad32(x64_v3.RCX, x64_v3.R13, 60)
+    emitDynObjSlotAccess(mut &b, x64_v3.RDX, x64_v3.RCX, false, mut &misses)
+
+    // Clean hit (R10D = 0)
+    let hitClean = b.pos()
+    b.patchRel32(pHit0, hitClean); b.patchRel32(pHit1, hitClean); b.patchRel32(pHit2, hitClean)
+    b.xor32RR(x64_v3.R10, x64_v3.R10)
+    b.addImm(x64_v3.RSP, 40); b.pop(x64_v3.R13); b.pop(x64_v3.RBP); b.ret()
+
+    // Miss (R10D = 2)
+    patchJitAll(mut &b, &misses, b.pos())
+    b.movImm32(x64_v3.R10, 2)
+    b.addImm(x64_v3.RSP, 40); b.pop(x64_v3.R13); b.pop(x64_v3.RBP); b.ret()
+    return b.bytes
+}
+
 // Phase 55: Shared engine-wide T1 property store cold helper (stPropSlow + stPropColdFast + domSetFast).
 // Entry: RCX=obj, RAX=val, EDX=sym, R8=megaPropAddr, R9=megaTransAddr, R11d=stFlags (0=skip megaStore), [RSP+8]=(fnId<<32)|maxBuiltinSpan.
 // Exit:  R10d==0 (HIT), R10d==1 (DOM HIT -> check exc), R10d==2 (MISS -> RAX intact for SLOW_ST_PROP bridge).
@@ -4335,6 +4457,8 @@ pub fn emitJitStartupStubs(inp: &JitStubInputs): JitStubAddrs {
     let looseEqColdOff = placeStubTop(arenaRw, mut &stubTop, &looseEqColdCode)
     let t1PropColdCode = emitT1PropColdHelper(fnTableAddr, arenaAddr + ldPropColdOff, inp.domGetFastAddr)
     let t1PropColdOff = placeStubTop(arenaRw, mut &stubTop, &t1PropColdCode)
+    let t1LdPropDynCode = emitT1LdPropDynHelper(fnTableAddr)
+    let t1LdPropDynOff = placeStubTop(arenaRw, mut &stubTop, &t1LdPropDynCode)
     let megaMethCode = emitMegaMethFastHelper(fnTableAddr, inp.directNatCallAddr, inp.domMethFastAddr, arenaAddr + ccaWrapOff, inp.strIndexOfAddr)
     let megaMethOff = placeStubTop(arenaRw, mut &stubTop, &megaMethCode)
     let collFastCode = if inp.collFastAddr != 0 { emitCollFastHelper(inp.collFastAddr) } else { [] }
@@ -4395,7 +4519,7 @@ pub fn emitJitStartupStubs(inp: &JitStubInputs): JitStubAddrs {
         hasOwnPropFastAddr: arenaAddr + hasOwnOff, collFastAddr: effCollFastAddr, slotRepsPtrAddr: slotRepsPtrAddr,
         slotRepUpdateAddr: arenaAddr + slotRepUpdOff, slotRepJoinAddr: arenaAddr + slotRepJoinOff,
         wpFireStubAddr: arenaAddr + wpFireStubOff, looseEqColdAddr: arenaAddr + looseEqColdOff,
-        t1PropColdAddr: arenaAddr + t1PropColdOff, megaMethCallAddr: arenaAddr + megaMethOff,
+        t1PropColdAddr: arenaAddr + t1PropColdOff, t1LdPropDynAddr: arenaAddr + t1LdPropDynOff, megaMethCallAddr: arenaAddr + megaMethOff,
         t1CallMethDynAddr: arenaAddr + t1CallMethDynOff,
         t1NativeDispAddr: arenaAddr + t1NatDispOff, t1PrimTruthyAddr: arenaAddr + t1PrimTruthyOff,
         t1RelCmpAddr: arenaAddr + t1RelCmpOff, t1PropStoreColdAddr: arenaAddr + t1PropStoreOff,
