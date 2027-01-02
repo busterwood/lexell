@@ -1,0 +1,1594 @@
+// node_fs: Node.js `node:fs` and `node:fs/promises`.
+// - Native Lexell zero-copy sync APIs directly over ArrayBuffer/RawByteView pointers
+// - Exact Node-compatible coded errors (.code, .errno < 0, .syscall, .path)
+// - Real Linux inotify FSWatcher integrated with node_loop.lxl
+// - Lazy JS wrapper for async callbacks, fs.promises + FileHandle, createReadStream/WriteStream
+
+import "fs"
+import "io"
+import "os"
+import "strings"
+import "ffi"
+import "./node_bridge"
+import "./node_env"
+import "./node_buffer"
+import "./node_events"
+import "./node_stream"
+
+extern "c" fn cOpen(path: &str, flags: i32, mode: i32): i32 as "open"
+extern "c" fn cCloseFs(fd: i32): i32 as "close"
+extern "c" fn cReadPtr(fd: i32, buf: ptr, n: int): int as "read"
+extern "c" fn cReadBuf(fd: int, buf: mut &[byte], n: int): int as "lxl_read"
+extern "c" fn cWritePtr(fd: i32, buf: ptr, n: int): int as "write"
+extern "c" fn cWriteBuf(fd: int, buf: &[byte], n: int): int as "lxllib_write"
+extern "c" fn cPreadPtr(fd: i32, buf: ptr, n: int, off: int): int as "pread"
+extern "c" fn cPwritePtr(fd: i32, buf: ptr, n: int, off: int): int as "pwrite"
+extern "c" fn cStatBuf(path: &str, buf: mut &[byte]): i32 as "stat"
+extern "c" fn cLstatBuf(path: &str, buf: mut &[byte]): i32 as "lstat"
+extern "c" fn cFstatBuf(fd: i32, buf: mut &[byte]): i32 as "fstat"
+extern "c" fn cFtruncate(fd: i32, len: int): i32 as "ftruncate"
+extern "c" fn cTruncate(path: &str, len: int): i32 as "truncate"
+extern "c" fn cFsyncFs(fd: i32): i32 as "fsync"
+extern "c" fn cUnlink(path: &str): i32 as "unlink"
+extern "c" fn cRmdir(path: &str): i32 as "rmdir"
+extern "c" fn cMkdir(path: &str, mode: u32): i32 as "mkdir"
+extern "c" fn cRename(oldP: &str, newP: &str): i32 as "rename"
+extern "c" fn cChmod(path: &str, mode: u32): i32 as "chmod"
+extern "c" fn cSymlink(target: &str, path: &str): i32 as "symlink"
+extern "c" fn cLink(oldP: &str, newP: &str): i32 as "link"
+extern "c" fn cReadlink(path: &str, buf: mut &[byte], n: int): int as "readlink"
+extern "c" fn cAccess(path: &str, mode: i32): i32 as "access"
+extern "c" fn cMkdtemp(tmpl: mut &[byte]): ptr as "mkdtemp"
+extern "c" fn cUtimes(path: &str, times: &[int]): i32 as "utimes"
+extern "c" fn cErrno(): int as "lxl_errno"
+extern "c" fn cInotifyInit1(flags: i32): i32 as "inotify_init1"
+extern "c" fn cInotifyAddWatch(fd: i32, path: &str, mask: u32): i32 as "inotify_add_watch"
+
+fn rvPtrAt(rv: &node_bridge.RawByteView, off: int): ptr {
+    let rel = rv.byteOffset + off
+    if rel == 0 { return rv.data }
+    let a = rv.addr + rel
+    var box = ffi.alloc(8)
+    for b in 0..8 {
+        box.set(b, byte((a >> (b * 8)) & 0xFF))
+    }
+    return box.getPtr(0)
+}
+
+// Linux x86-64 constants
+const O_RDONLY: i32 = 0
+const O_WRONLY: i32 = 1
+const O_RDWR: i32 = 2
+const O_CREAT: i32 = 64
+const O_EXCL: i32 = 128
+const O_TRUNC: i32 = 512
+const O_APPEND: i32 = 1024
+const O_SYNC: i32 = 1052672
+
+const F_OK: i32 = 0
+const R_OK: i32 = 4
+const W_OK: i32 = 2
+const X_OK: i32 = 1
+const COPYFILE_EXCL: int = 1
+
+const IN_NONBLOCK: i32 = 2048
+const IN_CLOEXEC: i32 = 524288
+const IN_WATCH_MASK: u32 = 4046 // MODIFY|ATTRIB|CLOSE_WRITE|MOVED_FROM|MOVED_TO|CREATE|DELETE|DELETE_SELF|MOVE_SELF
+
+// ---------------------------------------------------------------- Errno & Coded Errors
+
+fn errnoCode(e: int): str {
+    if e == 1 { return "EPERM" }
+    if e == 2 { return "ENOENT" }
+    if e == 5 { return "EIO" }
+    if e == 9 { return "EBADF" }
+    if e == 11 { return "EAGAIN" }
+    if e == 12 { return "ENOMEM" }
+    if e == 13 { return "EACCES" }
+    if e == 16 { return "EBUSY" }
+    if e == 17 { return "EEXIST" }
+    if e == 18 { return "EXDEV" }
+    if e == 20 { return "ENOTDIR" }
+    if e == 21 { return "EISDIR" }
+    if e == 22 { return "EINVAL" }
+    if e == 24 { return "EMFILE" }
+    if e == 28 { return "ENOSPC" }
+    if e == 30 { return "EROFS" }
+    if e == 32 { return "EPIPE" }
+    if e == 39 { return "ENOTEMPTY" }
+    if e == 40 { return "ELOOP" }
+    if e == 36 { return "ENAMETOOLONG" }
+    return "EIO"
+}
+
+fn errnoDesc(e: int): str {
+    if e == 1 { return "operation not permitted" }
+    if e == 2 { return "no such file or directory" }
+    if e == 5 { return "i/o error" }
+    if e == 9 { return "bad file descriptor" }
+    if e == 11 { return "resource temporarily unavailable" }
+    if e == 12 { return "not enough memory" }
+    if e == 13 { return "permission denied" }
+    if e == 16 { return "resource busy or locked" }
+    if e == 17 { return "file already exists" }
+    if e == 18 { return "cross-device link not permitted" }
+    if e == 20 { return "not a directory" }
+    if e == 21 { return "illegal operation on a directory" }
+    if e == 22 { return "invalid argument" }
+    if e == 24 { return "too many open files" }
+    if e == 28 { return "no space left on device" }
+    if e == 30 { return "read-only file system" }
+    if e == 32 { return "broken pipe" }
+    if e == 39 { return "directory not empty" }
+    if e == 40 { return "too many levels of symbolic links" }
+    if e == 36 { return "name too long" }
+    return "unknown error"
+}
+
+fn throwFsError(vm: mut &node_bridge.Vm, e: int, syscall: &str, path: &str): node_bridge.JsVal {
+    let code = errnoCode(e)
+    let desc = errnoDesc(e)
+    let msg = if len(path) > 0 {
+        code + ": " + desc + ", " + syscall.clone() + " '" + path.clone() + "'"
+    } else {
+        code + ": " + desc + ", " + syscall.clone()
+    }
+    let err = node_bridge.makeCodedError(vm, "Error", &code, &msg)
+    let rm = node_bridge.pushTempRoot(vm, err)
+    let live = node_bridge.asIdx(node_bridge.tempRootAt(vm, rm))
+    node_bridge.setPropNamed(vm, live, "errno", node_bridge.valInt(i32(-e)))
+    let scV = node_bridge.newStr(vm, syscall)
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "syscall", scV)
+    if len(path) > 0 {
+        let pV = node_bridge.newStr(vm, path)
+        node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "path", pV)
+    }
+    let finalErr = node_bridge.tempRootAt(vm, rm)
+    node_bridge.popTempRootsTo(vm, rm)
+    vm.hasException = true
+    vm.excVal = finalErr
+    vm.excFromThrow = true
+    return node_bridge.JS_UNDEF
+}
+
+// ---------------------------------------------------------------- Path / Encoding / Flags Helpers
+
+fn hexDigit(b: byte): int {
+    if b >= byte('0') && b <= byte('9') { return int(b) - int(byte('0')) }
+    if b >= byte('a') && b <= byte('f') { return int(b) - int(byte('a')) + 10 }
+    if b >= byte('A') && b <= byte('F') { return int(b) - int(byte('A')) + 10 }
+    return -1
+}
+
+fn percentDecodePath(s: &str): str {
+    var out: []byte = withCapacity(len(s))
+    var i = 0
+    while i < len(s) {
+        let b = strByte(s, i)
+        if b == byte('%') && i + 2 < len(s) {
+            let h1 = hexDigit(strByte(s, i + 1))
+            let h2 = hexDigit(strByte(s, i + 2))
+            if h1 >= 0 && h2 >= 0 {
+                append(mut &out, byte((h1 << 4) | h2))
+                i += 3
+                continue
+            }
+        }
+        append(mut &out, b)
+        i += 1
+    }
+    return strFromBytes(&out)
+}
+
+fn coercePath(vm: mut &node_bridge.Vm, v: node_bridge.JsVal): Option[str] {
+    if node_bridge.isStr(v) {
+        return Some(node_bridge.valToStr(vm, v))
+    }
+    if node_bridge.isObj(v) {
+        match node_bridge.rawByteView(vm, v) {
+            Some(rv) {
+                if rv.byteLength <= 0 { return Some("") }
+                var bs = array(rv.byteLength, byte(0))
+                node_bridge.memcpyAddr(node_bridge.bytesAddr(&bs), rv.viewAddr(), rv.byteLength)
+                return Some(strFromBytes(&bs))
+            }
+            None {}
+        }
+        let slotV = node_bridge.rawOwnProp(vm, node_bridge.asIdx(v), node_bridge.internProp(vm, "__urlSlot"))
+        if node_bridge.isInt(slotV) {
+            let uSlot = int(node_bridge.asInt(slotV))
+            var isFileUrl = false
+            var urlFound = false
+            var rawPath = ""
+            node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+                if len(slot) == 0 || uSlot < 0 || uSlot >= len(slot[0].urlSlots) { return }
+                let us = &slot[0].urlSlots[uSlot]
+                if !us.alive { return }
+                urlFound = true
+                if us.protocol == "file:" {
+                    isFileUrl = true
+                    rawPath = us.pathname.clone()
+                }
+            })
+            if urlFound {
+                if !isFileUrl {
+                    let _e = node_bridge.throwCodedError(vm, "TypeError", "ERR_INVALID_URL_SCHEME", "The URL must be of scheme file")
+                    return None
+                }
+                return Some(percentDecodePath(&rawPath))
+            }
+        }
+        let hrefV = node_bridge.getProp(vm, node_bridge.asIdx(v), node_bridge.internProp(vm, "href"))
+        if node_bridge.isStr(hrefV) {
+            let href = node_bridge.valToStr(vm, hrefV)
+            if strings.startsWith(&href, "file://") {
+                var p = href[7..len(&href)].clone()
+                let q = strFindByte(&p, 0, '?')
+                if q >= 0 { p = p[0..q].clone() }
+                let h = strFindByte(&p, 0, '#')
+                if h >= 0 { p = p[0..h].clone() }
+                return Some(percentDecodePath(&p))
+            }
+            let _e = node_bridge.throwCodedError(vm, "TypeError", "ERR_INVALID_URL_SCHEME", "The URL must be of scheme file")
+            return None
+        }
+    }
+    let _e = node_bridge.throwCodedError(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"path\" argument must be of type string or an instance of Buffer or URL")
+    return None
+}
+
+fn parseFlags(vm: mut &node_bridge.Vm, v: node_bridge.JsVal): i32 {
+    if node_bridge.isUndef(v) || node_bridge.isNull(v) { return O_RDONLY }
+    if node_bridge.isNumber(v) { return i32(node_bridge.toI32(vm, v)) }
+    let s = node_bridge.valToStr(vm, v)
+    if s == "r" { return O_RDONLY }
+    if s == "r+" { return O_RDWR }
+    if s == "rs" || s == "sr" { return O_RDONLY | O_SYNC }
+    if s == "rs+" || s == "sr+" { return O_RDWR | O_SYNC }
+    if s == "w" { return O_WRONLY | O_CREAT | O_TRUNC }
+    if s == "wx" || s == "xw" { return O_WRONLY | O_CREAT | O_EXCL }
+    if s == "w+" { return O_RDWR | O_CREAT | O_TRUNC }
+    if s == "wx+" || s == "xw+" { return O_RDWR | O_CREAT | O_EXCL }
+    if s == "a" { return O_WRONLY | O_CREAT | O_APPEND }
+    if s == "ax" || s == "xa" { return O_WRONLY | O_CREAT | O_APPEND | O_EXCL }
+    if s == "a+" { return O_RDWR | O_CREAT | O_APPEND }
+    if s == "ax+" || s == "xa+" { return O_RDWR | O_CREAT | O_APPEND | O_EXCL }
+    return O_RDONLY
+}
+
+fn extractEncodingOpt(vm: mut &node_bridge.Vm, opt: node_bridge.JsVal): str {
+    if node_bridge.isUndef(opt) || node_bridge.isNull(opt) { return "" }
+    if node_bridge.isStr(opt) { return node_bridge.valToStr(vm, opt) }
+    if node_bridge.isObj(opt) {
+        let ev = node_bridge.getProp(vm, node_bridge.asIdx(opt), node_bridge.internProp(vm, "encoding"))
+        if node_bridge.isStr(ev) { return node_bridge.valToStr(vm, ev) }
+    }
+    return ""
+}
+
+fn extractOptBool(vm: mut &node_bridge.Vm, opt: node_bridge.JsVal, name: &str, def: bool): bool {
+    if !node_bridge.isObj(opt) { return def }
+    let v = node_bridge.getProp(vm, node_bridge.asIdx(opt), node_bridge.internProp(vm, name))
+    if node_bridge.isUndef(v) { return def }
+    return node_bridge.isTruthy(vm, v)
+}
+
+fn extractOptInt(vm: mut &node_bridge.Vm, opt: node_bridge.JsVal, name: &str, def: int): int {
+    if !node_bridge.isObj(opt) { return def }
+    let v = node_bridge.getProp(vm, node_bridge.asIdx(opt), node_bridge.internProp(vm, name))
+    if node_bridge.isNumber(v) { return int(node_bridge.toI32(vm, v)) }
+    return def
+}
+
+// ---------------------------------------------------------------- Struct Stat Decoder
+
+fn readI64Le(buf: &[byte], off: int): int {
+    var v = 0
+    for i in 0..8 {
+        v = v | (int(buf[off + i]) << (i * 8))
+    }
+    return v
+}
+
+fn readU32LeFs(buf: &[byte], off: int): int {
+    return int(buf[off]) | (int(buf[off + 1]) << 8) | (int(buf[off + 2]) << 16) | (int(buf[off + 3]) << 24)
+}
+
+fn makeStatsObjFromBuf(vm: mut &node_bridge.Vm, st: &[byte]): node_bridge.JsVal {
+    // x86-64 Linux glibc struct stat offsets (144 bytes):
+    // dev=0 ino=8 nlink=16 mode=24 uid=28 gid=32 rdev=40 size=48 blksize=56 blocks=64
+    // atim=72 mtim=88 ctim=104 (each struct timespec is {sec: i64, nsec: i64})
+    let dev = readI64Le(st, 0)
+    let ino = readI64Le(st, 8)
+    let nlink = readI64Le(st, 16)
+    let mode = readU32LeFs(st, 24)
+    let uid = readU32LeFs(st, 28)
+    let gid = readU32LeFs(st, 32)
+    let rdev = readI64Le(st, 40)
+    let size = readI64Le(st, 48)
+    let blksize = readI64Le(st, 56)
+    let blocks = readI64Le(st, 64)
+    let atimeMs = float(readI64Le(st, 72)) * 1000.0f + float(readI64Le(st, 80)) / 1000000.0f
+    let mtimeMs = float(readI64Le(st, 88)) * 1000.0f + float(readI64Le(st, 96)) / 1000000.0f
+    let ctimeMs = float(readI64Le(st, 104)) * 1000.0f + float(readI64Le(st, 112)) / 1000000.0f
+    let fmtBits = mode & 0xF000
+
+    let off = node_bridge.newPlainObj(vm)
+    let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(off))
+    let lo = node_bridge.asIdx(node_bridge.tempRootAt(vm, rm))
+    node_bridge.setPropNamed(vm, lo, "dev", node_bridge.valNum(float(dev)))
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "ino", node_bridge.valNum(float(ino)))
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "nlink", node_bridge.valNum(float(nlink)))
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "mode", node_bridge.valInt(i32(mode)))
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "uid", node_bridge.valInt(i32(uid)))
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "gid", node_bridge.valInt(i32(gid)))
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "rdev", node_bridge.valNum(float(rdev)))
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "size", node_bridge.valNum(float(size)))
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "blksize", node_bridge.valNum(float(blksize)))
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "blocks", node_bridge.valNum(float(blocks)))
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "atimeMs", node_bridge.valNum(atimeMs))
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "mtimeMs", node_bridge.valNum(mtimeMs))
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "ctimeMs", node_bridge.valNum(ctimeMs))
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "birthtimeMs", node_bridge.valNum(ctimeMs))
+    let aD = node_bridge.newDateVal(vm, atimeMs)
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "atime", aD)
+    let mD = node_bridge.newDateVal(vm, mtimeMs)
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "mtime", mD)
+    let cD = node_bridge.newDateVal(vm, ctimeMs)
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "ctime", cD)
+    let bD = node_bridge.newDateVal(vm, ctimeMs)
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "birthtime", bD)
+    // Store raw kind bits for fast is* checks attached by JS prototype or inline
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "_fmt", node_bridge.valInt(i32(fmtBits)))
+    let out = node_bridge.tempRootAt(vm, rm)
+    node_bridge.popTempRootsTo(vm, rm)
+    return out
+}
+
+fn kindToFmtBits(k: fs.Kind): int {
+    return k.code()
+}
+
+fn makeDirentObj(vm: mut &node_bridge.Vm, name: &str, parentPath: &str, fmtBits: int): node_bridge.JsVal {
+    let off = node_bridge.newPlainObj(vm)
+    let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(off))
+    let nv = node_bridge.newStr(vm, name)
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "name", nv)
+    let pv = node_bridge.newStr(vm, parentPath)
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "parentPath", pv)
+    let p2 = node_bridge.newStr(vm, parentPath)
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "path", p2)
+    node_bridge.setPropNamed(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rm)), "_fmt", node_bridge.valInt(i32(fmtBits)))
+    let out = node_bridge.tempRootAt(vm, rm)
+    node_bridge.popTempRootsTo(vm, rm)
+    return out
+}
+
+// ---------------------------------------------------------------- Recursive Helpers
+
+type MkdirRes = record {
+    ok: bool
+    first: str
+    err: int
+}
+
+fn mkdirRecursive(p: &str, mode: u32): MkdirRes {
+    if fs.isDir(p) { return MkdirRes{ok: true, first: "", err: 0} }
+    var clean = p.clone()
+    while len(&clean) > 1 && strByte(&clean, len(&clean) - 1) == byte('/') {
+        clean = clean[0..len(&clean) - 1].clone()
+    }
+    if len(&clean) == 0 || clean == "/" || clean == "." { return MkdirRes{ok: true, first: "", err: 0} }
+    var lastSlash = -1
+    for i in 0..len(&clean) {
+        if strByte(&clean, i) == byte('/') { lastSlash = i }
+    }
+    var first = ""
+    if lastSlash > 0 {
+        let parent = clean[0..lastSlash].clone()
+        let pr = mkdirRecursive(&parent, mode)
+        if !pr.ok { return MkdirRes{ok: false, first: "", err: pr.err} }
+        first = pr.first.clone()
+    }
+    let r = cMkdir(&clean, mode)
+    if r != i32(0) {
+        let e = cErrno()
+        if e == 17 && fs.isDir(&clean) { return MkdirRes{ok: true, first: first, err: 0} }
+        return MkdirRes{ok: false, first: "", err: e}
+    }
+    if len(&first) == 0 { first = clean }
+    return MkdirRes{ok: true, first: first, err: 0}
+}
+
+fn rmRecursive(p: &str, force: bool): int {
+    var st = array(144, byte(0))
+    if cLstatBuf(p, mut &st) != i32(0) {
+        let e = cErrno()
+        if e == 2 && force { return 0 }
+        return e
+    }
+    let mode = readU32LeFs(&st, 24)
+    if (mode & 0xF000) == 0x4000 {
+        match fs.list(p) {
+            Ok(es) {
+                for i in 0..len(es) {
+                    let child = if p == "/" { "/" + es[i].name.clone() } else { p.clone() + "/" + es[i].name.clone() }
+                    let ce = rmRecursive(&child, force)
+                    if ce != 0 { return ce }
+                }
+            }
+            Err(ioe) { return ioe.errno }
+        }
+        if cRmdir(p) != i32(0) {
+            let e = cErrno()
+            if e == 2 && force { return 0 }
+            return e
+        }
+        return 0
+    }
+    if cUnlink(p) != i32(0) {
+        let e = cErrno()
+        if e == 2 && force { return 0 }
+        return e
+    }
+    return 0
+}
+
+fn readdirCollect(vm: mut &node_bridge.Vm, root: &str, relPrefix: &str, recursive: bool, withFileTypes: bool, arrOff: u32): int {
+    let curDir = if len(relPrefix) == 0 { root.clone() } else { root.clone() + "/" + relPrefix.clone() }
+    match fs.list(&curDir) {
+        Ok(es) {
+            let rmA = node_bridge.pushTempRoot(vm, node_bridge.valObj(arrOff))
+            for i in 0..len(es) {
+                let name = &es[i].name
+                let entryRel = if len(relPrefix) == 0 { name.clone() } else { relPrefix.clone() + "/" + name.clone() }
+                if withFileTypes {
+                    let dObj = makeDirentObj(vm, name, &curDir, kindToFmtBits(es[i].kind))
+                    node_bridge.arrPush(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmA)), dObj)
+                } else {
+                    let sv = node_bridge.newStr(vm, &entryRel)
+                    node_bridge.arrPush(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmA)), sv)
+                }
+                if recursive && es[i].kind == fs.Kind.Dir {
+                    let ce = readdirCollect(vm, root, &entryRel, true, withFileTypes, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmA)))
+                    if ce != 0 {
+                        node_bridge.popTempRootsTo(vm, rmA)
+                        return ce
+                    }
+                }
+            }
+            node_bridge.popTempRootsTo(vm, rmA)
+            return 0
+        }
+        Err(e) { return e.errno }
+    }
+}
+
+// ---------------------------------------------------------------- Zero-Copy Read / Write
+
+fn readFileToBuffer(vm: mut &node_bridge.Vm, path: &str, flags: i32): node_bridge.JsVal {
+    let fd = cOpen(path, flags, i32(0))
+    if fd < i32(0) { return throwFsError(vm, cErrno(), "open", path) }
+    var st = array(144, byte(0))
+    if cFstatBuf(fd, mut &st) != i32(0) {
+        let e = cErrno()
+        let _c = cCloseFs(fd)
+        return throwFsError(vm, e, "fstat", path)
+    }
+    let mode = readU32LeFs(&st, 24)
+    if (mode & 0xF000) == 0x4000 {
+        let _c = cCloseFs(fd)
+        return throwFsError(vm, 21, "read", "")
+    }
+    let size = readI64Le(&st, 48)
+    if size > 0 {
+        let buf = node_buffer.makeBufferZeroed(vm, size)
+        let rmB = node_bridge.pushTempRoot(vm, buf)
+        match node_bridge.rawByteView(vm, node_bridge.tempRootAt(vm, rmB)) {
+            Some(rv) {
+                var off = 0
+                while off < size {
+                    let n = cReadPtr(fd, rvPtrAt(&rv, off), size - off)
+                    if n < 0 {
+                        let e = cErrno()
+                        if e == 4 { continue } // EINTR
+                        let _c = cCloseFs(fd)
+                        node_bridge.popTempRootsTo(vm, rmB)
+                        return throwFsError(vm, e, "read", path)
+                    }
+                    if n == 0 { break }
+                    off += n
+                }
+                let _c = cCloseFs(fd)
+                if off < size {
+                    let abOff = node_bridge.taBufObjOff(vm, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmB)))
+                    let sliced = node_buffer.makeBufferView(vm, abOff, rv.byteOffset, off)
+                    node_bridge.popTempRootsTo(vm, rmB)
+                    return sliced
+                }
+                let out = node_bridge.tempRootAt(vm, rmB)
+                node_bridge.popTempRootsTo(vm, rmB)
+                return out
+            }
+            None {
+                let _c = cCloseFs(fd)
+                node_bridge.popTempRootsTo(vm, rmB)
+                return throwFsError(vm, 12, "read", path)
+            }
+        }
+    }
+    // Fallback for /proc, pipes, or empty files
+    var all: []byte = []
+    var chunk = array(8192, byte(0))
+    while true {
+        let n = cReadBuf(int(fd), mut &chunk, len(&chunk))
+        if n < 0 {
+            let e = cErrno()
+            if e == 4 { continue }
+            let _c = cCloseFs(fd)
+            return throwFsError(vm, e, "read", path)
+        }
+        if n == 0 { break }
+        for i in 0..n { append(mut &all, chunk[i]) }
+    }
+    let _c = cCloseFs(fd)
+    return node_buffer.makeBufferFromBytes(vm, &all)
+}
+
+fn writeRawBytesToFd(fd: i32, bs: &[byte]): int {
+    let total = len(bs)
+    if total == 0 { return 0 }
+    var off = 0
+    while off < total {
+        let w = if off == 0 {
+            cWriteBuf(int(fd), bs, total)
+        } else {
+            cWriteBuf(int(fd), &bs[off..total], total - off)
+        }
+        if w < 0 {
+            if w == -4 { continue }
+            return -w
+        }
+        off += w
+    }
+    return 0
+}
+
+fn writeDataToFdClean(vm: mut &node_bridge.Vm, fd: i32, dataVal: node_bridge.JsVal, encName: &str): int {
+    match node_bridge.rawByteView(vm, dataVal) {
+        Some(rv) {
+            var off = 0
+            while off < rv.byteLength {
+                let w = cWritePtr(fd, rvPtrAt(&rv, off), rv.byteLength - off)
+                if w < 0 {
+                    let e = cErrno()
+                    if e == 4 { continue }
+                    return e
+                }
+                off += w
+            }
+            return 0
+        }
+        None {
+            let enc = if len(encName) > 0 { node_buffer.parseEncoding(encName) } else { 0 }
+            let bs = if enc > 0 {
+                node_buffer.decodeStringBytes(vm, dataVal, enc)
+            } else {
+                strToBytes(&node_bridge.strToLex(vm, dataVal))
+            }
+            return writeRawBytesToFd(fd, &bs)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Dispatcher
+
+pub fn dispatchFs(vm: mut &node_bridge.Vm, hostId: int, thisVal: node_bridge.JsVal, args: &[node_bridge.JsVal]): node_bridge.JsVal {
+    let _tv = thisVal
+
+    if hostId == node_env.NHF_FS_READ_FILE_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 22, "open", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let path = pOpt.unwrap()
+        let opt = if len(args) >= 2 { args[1] } else { node_bridge.JS_UNDEF }
+        let encName = extractEncodingOpt(vm, opt)
+        var flags = O_RDONLY
+        if node_bridge.isObj(opt) {
+            let fv = node_bridge.getProp(vm, node_bridge.asIdx(opt), node_bridge.internProp(vm, "flag"))
+            if !node_bridge.isUndef(fv) { flags = parseFlags(vm, fv) }
+        }
+        let buf = readFileToBuffer(vm, &path, flags)
+        if node_bridge.hasExc(vm) { return node_bridge.JS_UNDEF }
+        if len(&encName) == 0 { return buf }
+        let enc = node_buffer.parseEncoding(&encName)
+        if enc < 0 { return node_bridge.throwCodedError(vm, "TypeError", "ERR_INVALID_ARG_VALUE", "Unknown encoding: " + encName) }
+        match node_bridge.rawByteView(vm, buf) {
+            Some(rv) { return node_bridge.newStrOwned(vm, node_buffer.encodePtrToStr(rv.data, rv.byteOffset, rv.byteLength, enc)) }
+            None { return node_bridge.newStr(vm, "") }
+        }
+    }
+
+    if hostId == node_env.NHF_FS_WRITE_FILE_SYNC || hostId == node_env.NHF_FS_APPEND_FILE_SYNC {
+        if len(args) < 2 { return throwFsError(vm, 22, "open", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let path = pOpt.unwrap()
+        let opt = if len(args) >= 3 { args[2] } else { node_bridge.JS_UNDEF }
+        let encName = extractEncodingOpt(vm, opt)
+        let mode = u32(extractOptInt(vm, opt, "mode", 0x1B6)) // 0666
+        var flags = if hostId == node_env.NHF_FS_APPEND_FILE_SYNC {
+            O_WRONLY | O_CREAT | O_APPEND
+        } else {
+            O_WRONLY | O_CREAT | O_TRUNC
+        }
+        if node_bridge.isObj(opt) {
+            let fv = node_bridge.getProp(vm, node_bridge.asIdx(opt), node_bridge.internProp(vm, "flag"))
+            if !node_bridge.isUndef(fv) { flags = parseFlags(vm, fv) }
+        }
+        let fd = cOpen(&path, flags, i32(mode))
+        if fd < i32(0) { return throwFsError(vm, cErrno(), "open", &path) }
+        let we = writeDataToFdClean(vm, fd, args[1], &encName)
+        let _c = cCloseFs(fd)
+        if we != 0 { return throwFsError(vm, we, "write", &path) }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_COPY_FILE_SYNC {
+        if len(args) < 2 { return throwFsError(vm, 22, "copyfile", "") }
+        let sOpt = coercePath(vm, args[0])
+        if sOpt.isNone() { return node_bridge.JS_UNDEF }
+        let dOpt = coercePath(vm, args[1])
+        if dOpt.isNone() { return node_bridge.JS_UNDEF }
+        let src = sOpt.unwrap()
+        let dest = dOpt.unwrap()
+        let mode = if len(args) >= 3 && node_bridge.isNumber(args[2]) { int(node_bridge.toI32(vm, args[2])) } else { 0 }
+        let sfd = cOpen(&src, O_RDONLY, i32(0))
+        if sfd < i32(0) { return throwFsError(vm, cErrno(), "copyfile", &src) }
+        let dflags = O_WRONLY | O_CREAT | (if (mode & COPYFILE_EXCL) != 0 { O_EXCL } else { O_TRUNC })
+        let dfd = cOpen(&dest, dflags, i32(0x1A4))
+        if dfd < i32(0) {
+            let e = cErrno()
+            let _c = cCloseFs(sfd)
+            return throwFsError(vm, e, "copyfile", &dest)
+        }
+        var buf = array(65536, byte(0))
+        var err = 0
+        while true {
+            let n = cReadBuf(int(sfd), mut &buf, len(&buf))
+            if n < 0 {
+                let e = cErrno()
+                if e == 4 { continue }
+                err = e
+                break
+            }
+            if n == 0 { break }
+            let we = writeRawBytesToFd(dfd, &buf[0..n])
+            if we != 0 { err = we; break }
+        }
+        let _c1 = cCloseFs(sfd)
+        let _c2 = cCloseFs(dfd)
+        if err != 0 { return throwFsError(vm, err, "copyfile", &dest) }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_RENAME_SYNC {
+        if len(args) < 2 { return throwFsError(vm, 22, "rename", "") }
+        let oOpt = coercePath(vm, args[0])
+        if oOpt.isNone() { return node_bridge.JS_UNDEF }
+        let nOpt = coercePath(vm, args[1])
+        if nOpt.isNone() { return node_bridge.JS_UNDEF }
+        let op = oOpt.unwrap()
+        let np = nOpt.unwrap()
+        if cRename(&op, &np) != i32(0) { return throwFsError(vm, cErrno(), "rename", &op) }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_UNLINK_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 22, "unlink", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        if cUnlink(&p) != i32(0) { return throwFsError(vm, cErrno(), "unlink", &p) }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_RM_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 22, "rm", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        let opt = if len(args) >= 2 { args[1] } else { node_bridge.JS_UNDEF }
+        let recursive = extractOptBool(vm, opt, "recursive", false)
+        let force = extractOptBool(vm, opt, "force", false)
+        if recursive {
+            let e = rmRecursive(&p, force)
+            if e != 0 { return throwFsError(vm, e, "rm", &p) }
+            return node_bridge.JS_UNDEF
+        }
+        var st = array(144, byte(0))
+        if cLstatBuf(&p, mut &st) != i32(0) {
+            let e = cErrno()
+            if e == 2 && force { return node_bridge.JS_UNDEF }
+            return throwFsError(vm, e, "lstat", &p)
+        }
+        if (readU32LeFs(&st, 24) & 0xF000) == 0x4000 {
+            return throwFsError(vm, 21, "rm", &p)
+        }
+        if cUnlink(&p) != i32(0) {
+            let e = cErrno()
+            if e == 2 && force { return node_bridge.JS_UNDEF }
+            return throwFsError(vm, e, "unlink", &p)
+        }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_MKDIR_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 22, "mkdir", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        let opt = if len(args) >= 2 { args[1] } else { node_bridge.JS_UNDEF }
+        let mode = if node_bridge.isNumber(opt) {
+            u32(node_bridge.toI32(vm, opt))
+        } else {
+            u32(extractOptInt(vm, opt, "mode", 0x1FF)) // 0777
+        }
+        let recursive = extractOptBool(vm, opt, "recursive", false)
+        if recursive {
+            let mr = mkdirRecursive(&p, mode)
+            if !mr.ok { return throwFsError(vm, mr.err, "mkdir", &p) }
+            if len(&mr.first) > 0 { return node_bridge.newStrOwned(vm, mr.first.clone()) }
+            return node_bridge.JS_UNDEF
+        }
+        if cMkdir(&p, mode) != i32(0) { return throwFsError(vm, cErrno(), "mkdir", &p) }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_RMDIR_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 22, "rmdir", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        let opt = if len(args) >= 2 { args[1] } else { node_bridge.JS_UNDEF }
+        if extractOptBool(vm, opt, "recursive", false) {
+            let e = rmRecursive(&p, false)
+            if e != 0 { return throwFsError(vm, e, "rmdir", &p) }
+            return node_bridge.JS_UNDEF
+        }
+        if cRmdir(&p) != i32(0) { return throwFsError(vm, cErrno(), "rmdir", &p) }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_READDIR_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 22, "scandir", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        let opt = if len(args) >= 2 { args[1] } else { node_bridge.JS_UNDEF }
+        let withFileTypes = extractOptBool(vm, opt, "withFileTypes", false)
+        let recursive = extractOptBool(vm, opt, "recursive", false)
+        let arrOff = node_bridge.newArray(vm, 0)
+        let rmA = node_bridge.pushTempRoot(vm, node_bridge.valObj(arrOff))
+        let e = readdirCollect(vm, &p, "", recursive, withFileTypes, node_bridge.asIdx(node_bridge.tempRootAt(vm, rmA)))
+        if e != 0 {
+            node_bridge.popTempRootsTo(vm, rmA)
+            return throwFsError(vm, e, "scandir", &p)
+        }
+        let out = node_bridge.tempRootAt(vm, rmA)
+        node_bridge.popTempRootsTo(vm, rmA)
+        return out
+    }
+
+    if hostId == node_env.NHF_FS_STAT_SYNC || hostId == node_env.NHF_FS_LSTAT_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 22, "stat", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        let opt = if len(args) >= 2 { args[1] } else { node_bridge.JS_UNDEF }
+        let throwIfNo = extractOptBool(vm, opt, "throwIfNoEntry", true)
+        var st = array(144, byte(0))
+        let r = if hostId == node_env.NHF_FS_LSTAT_SYNC { cLstatBuf(&p, mut &st) } else { cStatBuf(&p, mut &st) }
+        if r != i32(0) {
+            let e = cErrno()
+            if !throwIfNo && (e == 2 || e == 20) { return node_bridge.JS_UNDEF }
+            return throwFsError(vm, e, if hostId == node_env.NHF_FS_LSTAT_SYNC { "lstat" } else { "stat" }, &p)
+        }
+        return makeStatsObjFromBuf(vm, &st)
+    }
+
+    if hostId == node_env.NHF_FS_FSTAT_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 9, "fstat", "") }
+        let fd = i32(node_bridge.toI32(vm, args[0]))
+        var st = array(144, byte(0))
+        if cFstatBuf(fd, mut &st) != i32(0) { return throwFsError(vm, cErrno(), "fstat", "") }
+        return makeStatsObjFromBuf(vm, &st)
+    }
+
+    if hostId == node_env.NHF_FS_EXISTS_SYNC {
+        if len(args) < 1 { return node_bridge.JS_FALSE }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() {
+            node_bridge.clearExc(vm)
+            return node_bridge.JS_FALSE
+        }
+        let p = pOpt.unwrap()
+        return node_bridge.valBool(cAccess(&p, F_OK) == i32(0))
+    }
+
+    if hostId == node_env.NHF_FS_ACCESS_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 22, "access", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        let mode = if len(args) >= 2 && node_bridge.isNumber(args[1]) { i32(node_bridge.toI32(vm, args[1])) } else { F_OK }
+        if cAccess(&p, mode) != i32(0) { return throwFsError(vm, cErrno(), "access", &p) }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_REALPATH_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 22, "realpath", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        match fs.realpath(&p) {
+            Ok(rp) { return node_bridge.newStrOwned(vm, rp) }
+            Err(e) { return throwFsError(vm, e.errno, "realpath", &p) }
+        }
+    }
+
+    if hostId == node_env.NHF_FS_READLINK_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 22, "readlink", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        var buf = array(4096, byte(0))
+        let n = cReadlink(&p, mut &buf, len(&buf))
+        if n < 0 { return throwFsError(vm, cErrno(), "readlink", &p) }
+        return node_bridge.newStrOwned(vm, strFromBytes(&buf[0..n]))
+    }
+
+    if hostId == node_env.NHF_FS_SYMLINK_SYNC {
+        if len(args) < 2 { return throwFsError(vm, 22, "symlink", "") }
+        let tOpt = coercePath(vm, args[0])
+        if tOpt.isNone() { return node_bridge.JS_UNDEF }
+        let pOpt = coercePath(vm, args[1])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let target = tOpt.unwrap()
+        let p = pOpt.unwrap()
+        if cSymlink(&target, &p) != i32(0) { return throwFsError(vm, cErrno(), "symlink", &p) }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_LINK_SYNC {
+        if len(args) < 2 { return throwFsError(vm, 22, "link", "") }
+        let oOpt = coercePath(vm, args[0])
+        if oOpt.isNone() { return node_bridge.JS_UNDEF }
+        let nOpt = coercePath(vm, args[1])
+        if nOpt.isNone() { return node_bridge.JS_UNDEF }
+        let op = oOpt.unwrap()
+        let np = nOpt.unwrap()
+        if cLink(&op, &np) != i32(0) { return throwFsError(vm, cErrno(), "link", &np) }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_CHMOD_SYNC {
+        if len(args) < 2 { return throwFsError(vm, 22, "chmod", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        let mode = u32(node_bridge.toI32(vm, args[1]))
+        if cChmod(&p, mode) != i32(0) { return throwFsError(vm, cErrno(), "chmod", &p) }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_TRUNCATE_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 22, "truncate", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        let length = if len(args) >= 2 && node_bridge.isNumber(args[1]) { int(node_bridge.toNumber(vm, args[1])) } else { 0 }
+        if cTruncate(&p, length) != i32(0) { return throwFsError(vm, cErrno(), "truncate", &p) }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_FTRUNCATE_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 9, "ftruncate", "") }
+        let fd = i32(node_bridge.toI32(vm, args[0]))
+        let length = if len(args) >= 2 && node_bridge.isNumber(args[1]) { int(node_bridge.toNumber(vm, args[1])) } else { 0 }
+        if cFtruncate(fd, length) != i32(0) { return throwFsError(vm, cErrno(), "ftruncate", "") }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_MKDTEMP_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 22, "mkdtemp", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let prefix = pOpt.unwrap()
+        let tmplStr = prefix.clone() + "XXXXXX"
+        var bs = strToBytes(&tmplStr)
+        append(mut &bs, byte(0))
+        let r = cMkdtemp(mut &bs)
+        if isNull(r) { return throwFsError(vm, cErrno(), "mkdtemp", &prefix) }
+        return node_bridge.newStrOwned(vm, strFromBytes(&bs[0..len(&bs) - 1]))
+    }
+
+    if hostId == node_env.NHF_FS_UTIMES_SYNC {
+        if len(args) < 3 { return throwFsError(vm, 22, "utimes", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        let atimeS = if node_bridge.isDate(vm, args[1]) { node_bridge.dateMs(vm, node_bridge.asIdx(args[1])) / 1000.0f } else { node_bridge.toNumber(vm, args[1]) }
+        let mtimeS = if node_bridge.isDate(vm, args[2]) { node_bridge.dateMs(vm, node_bridge.asIdx(args[2])) / 1000.0f } else { node_bridge.toNumber(vm, args[2]) }
+        let aSec = int(atimeS)
+        let aUsec = int((atimeS - float(aSec)) * 1000000.0f)
+        let mSec = int(mtimeS)
+        let mUsec = int((mtimeS - float(mSec)) * 1000000.0f)
+        var tv: []int = [aSec, aUsec, mSec, mUsec]
+        if cUtimes(&p, &tv) != i32(0) { return throwFsError(vm, cErrno(), "utimes", &p) }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_OPEN_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 22, "open", "") }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        let flags = if len(args) >= 2 { parseFlags(vm, args[1]) } else { O_RDONLY }
+        let mode = if len(args) >= 3 && node_bridge.isNumber(args[2]) { i32(node_bridge.toI32(vm, args[2])) } else { i32(0x1B6) }
+        let fd = cOpen(&p, flags, mode)
+        if fd < i32(0) { return throwFsError(vm, cErrno(), "open", &p) }
+        return node_bridge.valInt(fd)
+    }
+
+    if hostId == node_env.NHF_FS_READ_SYNC {
+        if len(args) < 2 { return throwFsError(vm, 22, "read", "") }
+        let fd = i32(node_bridge.toI32(vm, args[0]))
+        match node_bridge.rawByteView(vm, args[1]) {
+            Some(rv) {
+                var off = if len(args) >= 3 && node_bridge.isNumber(args[2]) { int(node_bridge.toI32(vm, args[2])) } else { 0 }
+                var length = if len(args) >= 4 && node_bridge.isNumber(args[3]) { int(node_bridge.toI32(vm, args[3])) } else { rv.byteLength - off }
+                if off < 0 { off = 0 }
+                if length < 0 { length = 0 }
+                if off + length > rv.byteLength { length = rv.byteLength - off }
+                if length == 0 { return node_bridge.valInt(i32(0)) }
+                let hasPos = len(args) >= 5 && !node_bridge.isNullish(args[4])
+                let n = if hasPos {
+                    cPreadPtr(fd, rvPtrAt(&rv, off), length, int(node_bridge.toNumber(vm, args[4])))
+                } else {
+                    cReadPtr(fd, rvPtrAt(&rv, off), length)
+                }
+                if n < 0 { return throwFsError(vm, cErrno(), "read", "") }
+                return node_bridge.valInt(i32(n))
+            }
+            None { return node_bridge.throwCodedError(vm, "TypeError", "ERR_INVALID_ARG_TYPE", "The \"buffer\" argument must be an instance of Buffer, TypedArray, or DataView") }
+        }
+    }
+
+    if hostId == node_env.NHF_FS_WRITE_SYNC {
+        if len(args) < 2 { return throwFsError(vm, 22, "write", "") }
+        let fd = i32(node_bridge.toI32(vm, args[0]))
+        match node_bridge.rawByteView(vm, args[1]) {
+            Some(rv) {
+                var off = if len(args) >= 3 && node_bridge.isNumber(args[2]) { int(node_bridge.toI32(vm, args[2])) } else { 0 }
+                var length = if len(args) >= 4 && node_bridge.isNumber(args[3]) { int(node_bridge.toI32(vm, args[3])) } else { rv.byteLength - off }
+                if off < 0 { off = 0 }
+                if length < 0 { length = 0 }
+                if off + length > rv.byteLength { length = rv.byteLength - off }
+                if length == 0 { return node_bridge.valInt(i32(0)) }
+                let hasPos = len(args) >= 5 && !node_bridge.isNullish(args[4])
+                let n = if hasPos {
+                    cPwritePtr(fd, rvPtrAt(&rv, off), length, int(node_bridge.toNumber(vm, args[4])))
+                } else {
+                    cWritePtr(fd, rvPtrAt(&rv, off), length)
+                }
+                if n < 0 { return throwFsError(vm, cErrno(), "write", "") }
+                return node_bridge.valInt(i32(n))
+            }
+            None {
+                let s = node_bridge.strToLex(vm, args[1])
+                let encName = if len(args) >= 4 && node_bridge.isStr(args[3]) { node_bridge.strToLex(vm, args[3]) } else { "utf8" }
+                let enc = node_buffer.parseEncoding(&encName)
+                let bs = if enc > 0 { node_buffer.decodeStringBytes(vm, args[1], enc) } else { strToBytes(&s) }
+                let we = writeRawBytesToFd(fd, &bs)
+                if we != 0 { return throwFsError(vm, we, "write", "") }
+                return node_bridge.valInt(i32(len(&bs)))
+            }
+        }
+    }
+
+    if hostId == node_env.NHF_FS_CLOSE_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 9, "close", "") }
+        let fd = i32(node_bridge.toI32(vm, args[0]))
+        if cCloseFs(fd) != i32(0) { return throwFsError(vm, cErrno(), "close", "") }
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_FSYNC_SYNC {
+        if len(args) < 1 { return throwFsError(vm, 9, "fsync", "") }
+        let fd = i32(node_bridge.toI32(vm, args[0]))
+        if cFsyncFs(fd) != i32(0) { return throwFsError(vm, cErrno(), "fsync", "") }
+        return node_bridge.JS_UNDEF
+    }
+
+    // inotify watch host primitives
+    if hostId == node_env.NHF_FS_WATCH_OPEN {
+        if len(args) < 3 { return node_bridge.valInt(i32(-1)) }
+        let pOpt = coercePath(vm, args[0])
+        if pOpt.isNone() { return node_bridge.JS_UNDEF }
+        let p = pOpt.unwrap()
+        let ifd = cInotifyInit1(IN_NONBLOCK | IN_CLOEXEC)
+        if ifd < i32(0) { return throwFsError(vm, cErrno(), "watch", &p) }
+        let wd = cInotifyAddWatch(ifd, &p, IN_WATCH_MASK)
+        if wd < i32(0) {
+            let e = cErrno()
+            let _c = cCloseFs(ifd)
+            return throwFsError(vm, e, "watch", &p)
+        }
+        let rmObj = node_bridge.pushTempRoot(vm, args[1])
+        let rmCb = node_bridge.pushTempRoot(vm, args[2])
+        let liveObj = node_bridge.tempRootAt(vm, rmObj)
+        let liveCb = node_bridge.tempRootAt(vm, rmCb)
+        var slotIdx = -1
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 { return }
+            let oh = slot[0].allocHandle(liveObj)
+            let ch = slot[0].allocHandle(liveCb)
+            for i in 0..len(slot[0].watchers) {
+                if !slot[0].watchers[i].alive {
+                    slot[0].watchers[i] = node_env.FsWatchEntry{
+                        alive: true, hasRef: true, fd: int(ifd),
+                        objHandle: oh, cbHandle: ch, path: p.clone()
+                    }
+                    slotIdx = i
+                    break
+                }
+            }
+            if slotIdx < 0 {
+                slotIdx = len(slot[0].watchers)
+                append(mut &slot[0].watchers, node_env.FsWatchEntry{
+                    alive: true, hasRef: true, fd: int(ifd),
+                    objHandle: oh, cbHandle: ch, path: p.clone()
+                })
+            }
+            slot[0].activeIoHandles += 1
+            slot[0].refIoHandles += 1
+        })
+        node_bridge.popTempRootsTo(vm, rmObj)
+        return node_bridge.valInt(i32(slotIdx))
+    }
+
+    if hostId == node_env.NHF_FS_WATCH_CLOSE {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].watchers) { return }
+            if !slot[0].watchers[idx].alive { return }
+            if slot[0].watchers[idx].fd >= 0 {
+                let _c = cCloseFs(i32(slot[0].watchers[idx].fd))
+                slot[0].watchers[idx].fd = -1
+            }
+            if slot[0].watchers[idx].hasRef {
+                slot[0].watchers[idx].hasRef = false
+                if slot[0].refIoHandles > 0 { slot[0].refIoHandles -= 1 }
+            }
+            if slot[0].activeIoHandles > 0 { slot[0].activeIoHandles -= 1 }
+            if slot[0].watchers[idx].objHandle >= 0 {
+                slot[0].freeHandle(slot[0].watchers[idx].objHandle)
+                slot[0].watchers[idx].objHandle = -1
+            }
+            if slot[0].watchers[idx].cbHandle >= 0 {
+                slot[0].freeHandle(slot[0].watchers[idx].cbHandle)
+                slot[0].watchers[idx].cbHandle = -1
+            }
+            slot[0].watchers[idx].alive = false
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_WATCH_REF {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].watchers) { return }
+            if slot[0].watchers[idx].alive && !slot[0].watchers[idx].hasRef {
+                slot[0].watchers[idx].hasRef = true
+                slot[0].refIoHandles += 1
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    if hostId == node_env.NHF_FS_WATCH_UNREF {
+        if len(args) < 1 { return node_bridge.JS_UNDEF }
+        let idx = int(node_bridge.toI32(vm, args[0]))
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || idx < 0 || idx >= len(slot[0].watchers) { return }
+            if slot[0].watchers[idx].alive && slot[0].watchers[idx].hasRef {
+                slot[0].watchers[idx].hasRef = false
+                if slot[0].refIoHandles > 0 { slot[0].refIoHandles -= 1 }
+            }
+        })
+        return node_bridge.JS_UNDEF
+    }
+
+    return node_bridge.JS_UNDEF
+}
+
+// ---------------------------------------------------------------- Lazy JS Wrapper
+
+fn fsJsWrapperSource(): str {
+    var L: []str = [
+        "(function(raw, EventEmitter, streamMod, Buffer) {",
+        "'use strict';",
+        "var Readable = streamMod.Readable;",
+        "var Writable = streamMod.Writable;",
+        "function Stats() {}",
+        "Stats.prototype.isFile = function() { return (this.mode & 0xF000) === 0x8000; };",
+        "Stats.prototype.isDirectory = function() { return (this.mode & 0xF000) === 0x4000; };",
+        "Stats.prototype.isSymbolicLink = function() { return (this.mode & 0xF000) === 0xA000; };",
+        "Stats.prototype.isBlockDevice = function() { return (this.mode & 0xF000) === 0x6000; };",
+        "Stats.prototype.isCharacterDevice = function() { return (this.mode & 0xF000) === 0x2000; };",
+        "Stats.prototype.isFIFO = function() { return (this.mode & 0xF000) === 0x1000; };",
+        "Stats.prototype.isSocket = function() { return (this.mode & 0xF000) === 0xC000; };",
+        "function wrapStats(s) { if (!s) return s; Object.setPrototypeOf(s, Stats.prototype); return s; }",
+        "function Dirent() {}",
+        "Dirent.prototype.isFile = function() { return (this._fmt & 0xF000) === 0x8000; };",
+        "Dirent.prototype.isDirectory = function() { return (this._fmt & 0xF000) === 0x4000; };",
+        "Dirent.prototype.isSymbolicLink = function() { return (this._fmt & 0xF000) === 0xA000; };",
+        "Dirent.prototype.isBlockDevice = function() { return (this._fmt & 0xF000) === 0x6000; };",
+        "Dirent.prototype.isCharacterDevice = function() { return (this._fmt & 0xF000) === 0x2000; };",
+        "Dirent.prototype.isFIFO = function() { return (this._fmt & 0xF000) === 0x1000; };",
+        "Dirent.prototype.isSocket = function() { return (this._fmt & 0xF000) === 0xC000; };",
+        "function wrapDirents(list, withTypes) {",
+        "  if (!withTypes) return list;",
+        "  for (var i = 0; i < list.length; i++) Object.setPrototypeOf(list[i], Dirent.prototype);",
+        "  return list;",
+        "}",
+        "var constants = {",
+        "  F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1,",
+        "  COPYFILE_EXCL: 1, COPYFILE_FICLONE: 2, COPYFILE_FICLONE_FORCE: 4,",
+        "  O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2, O_CREAT: 64, O_EXCL: 128, O_TRUNC: 512, O_APPEND: 1024",
+        "};",
+        "var fsObj = {",
+        "  constants: constants,",
+        "  Stats: Stats,",
+        "  Dirent: Dirent,",
+        "  readFileSync: raw.readFileSync,",
+        "  writeFileSync: raw.writeFileSync,",
+        "  appendFileSync: raw.appendFileSync,",
+        "  copyFileSync: raw.copyFileSync,",
+        "  renameSync: raw.renameSync,",
+        "  unlinkSync: raw.unlinkSync,",
+        "  rmSync: raw.rmSync,",
+        "  mkdirSync: raw.mkdirSync,",
+        "  rmdirSync: raw.rmdirSync,",
+        "  readdirSync: function(p, opts) {",
+        "    var wt = Boolean(opts && opts.withFileTypes);",
+        "    return wrapDirents(raw.readdirSync(p, opts), wt);",
+        "  },",
+        "  statSync: function(p, opts) { return wrapStats(raw.statSync(p, opts)); },",
+        "  lstatSync: function(p, opts) { return wrapStats(raw.lstatSync(p, opts)); },",
+        "  fstatSync: function(fd) { return wrapStats(raw.fstatSync(fd)); },",
+        "  existsSync: raw.existsSync,",
+        "  accessSync: raw.accessSync,",
+        "  realpathSync: raw.realpathSync,",
+        "  readlinkSync: raw.readlinkSync,",
+        "  symlinkSync: raw.symlinkSync,",
+        "  linkSync: raw.linkSync,",
+        "  chmodSync: raw.chmodSync,",
+        "  truncateSync: raw.truncateSync,",
+        "  ftruncateSync: raw.ftruncateSync,",
+        "  mkdtempSync: raw.mkdtempSync,",
+        "  utimesSync: raw.utimesSync,",
+        "  openSync: raw.openSync,",
+        "  readSync: raw.readSync,",
+        "  writeSync: raw.writeSync,",
+        "  closeSync: raw.closeSync,",
+        "  fsyncSync: raw.fsyncSync",
+        "};",
+        "function asyncCb(fn, args, cb) {",
+        "  if (typeof cb !== 'function') cb = function() {};",
+        "  setImmediate(function() {",
+        "    try { var r = fn.apply(null, args); cb(null, r); }",
+        "    catch (e) { cb(e); }",
+        "  });",
+        "}",
+        "function asyncP(fn, args) {",
+        "  return new Promise(function(resolve, reject) {",
+        "    setImmediate(function() {",
+        "      try { resolve(fn.apply(null, args)); }",
+        "      catch (e) { reject(e); }",
+        "    });",
+        "  });",
+        "}",
+        "fsObj.readFile = function(p, opts, cb) {",
+        "  if (typeof opts === 'function') { cb = opts; opts = undefined; }",
+        "  asyncCb(fsObj.readFileSync, [p, opts], cb);",
+        "};",
+        "fsObj.writeFile = function(p, data, opts, cb) {",
+        "  if (typeof opts === 'function') { cb = opts; opts = undefined; }",
+        "  asyncCb(fsObj.writeFileSync, [p, data, opts], cb);",
+        "};",
+        "fsObj.appendFile = function(p, data, opts, cb) {",
+        "  if (typeof opts === 'function') { cb = opts; opts = undefined; }",
+        "  asyncCb(fsObj.appendFileSync, [p, data, opts], cb);",
+        "};",
+        "fsObj.copyFile = function(s, d, mode, cb) {",
+        "  if (typeof mode === 'function') { cb = mode; mode = 0; }",
+        "  asyncCb(fsObj.copyFileSync, [s, d, mode], cb);",
+        "};",
+        "fsObj.rename = function(o, n, cb) { asyncCb(fsObj.renameSync, [o, n], cb); };",
+        "fsObj.unlink = function(p, cb) { asyncCb(fsObj.unlinkSync, [p], cb); };",
+        "fsObj.rm = function(p, opts, cb) {",
+        "  if (typeof opts === 'function') { cb = opts; opts = undefined; }",
+        "  asyncCb(fsObj.rmSync, [p, opts], cb);",
+        "};",
+        "fsObj.mkdir = function(p, opts, cb) {",
+        "  if (typeof opts === 'function') { cb = opts; opts = undefined; }",
+        "  asyncCb(fsObj.mkdirSync, [p, opts], cb);",
+        "};",
+        "fsObj.rmdir = function(p, opts, cb) {",
+        "  if (typeof opts === 'function') { cb = opts; opts = undefined; }",
+        "  asyncCb(fsObj.rmdirSync, [p, opts], cb);",
+        "};",
+        "fsObj.readdir = function(p, opts, cb) {",
+        "  if (typeof opts === 'function') { cb = opts; opts = undefined; }",
+        "  asyncCb(fsObj.readdirSync, [p, opts], cb);",
+        "};",
+        "fsObj.stat = function(p, opts, cb) {",
+        "  if (typeof opts === 'function') { cb = opts; opts = undefined; }",
+        "  asyncCb(fsObj.statSync, [p, opts], cb);",
+        "};",
+        "fsObj.lstat = function(p, opts, cb) {",
+        "  if (typeof opts === 'function') { cb = opts; opts = undefined; }",
+        "  asyncCb(fsObj.lstatSync, [p, opts], cb);",
+        "};",
+        "fsObj.fstat = function(fd, cb) { asyncCb(fsObj.fstatSync, [fd], cb); };",
+        "fsObj.access = function(p, mode, cb) {",
+        "  if (typeof mode === 'function') { cb = mode; mode = 0; }",
+        "  asyncCb(fsObj.accessSync, [p, mode], cb);",
+        "};",
+        "fsObj.realpath = function(p, opts, cb) {",
+        "  if (typeof opts === 'function') { cb = opts; opts = undefined; }",
+        "  asyncCb(fsObj.realpathSync, [p], cb);",
+        "};",
+        "fsObj.readlink = function(p, opts, cb) {",
+        "  if (typeof opts === 'function') { cb = opts; opts = undefined; }",
+        "  asyncCb(fsObj.readlinkSync, [p], cb);",
+        "};",
+        "fsObj.symlink = function(t, p, type, cb) {",
+        "  if (typeof type === 'function') { cb = type; type = undefined; }",
+        "  asyncCb(fsObj.symlinkSync, [t, p], cb);",
+        "};",
+        "fsObj.link = function(o, n, cb) { asyncCb(fsObj.linkSync, [o, n], cb); };",
+        "fsObj.chmod = function(p, mode, cb) { asyncCb(fsObj.chmodSync, [p, mode], cb); };",
+        "fsObj.truncate = function(p, len, cb) {",
+        "  if (typeof len === 'function') { cb = len; len = 0; }",
+        "  asyncCb(fsObj.truncateSync, [p, len], cb);",
+        "};",
+        "fsObj.ftruncate = function(fd, len, cb) {",
+        "  if (typeof len === 'function') { cb = len; len = 0; }",
+        "  asyncCb(fsObj.ftruncateSync, [fd, len], cb);",
+        "};",
+        "fsObj.mkdtemp = function(prefix, opts, cb) {",
+        "  if (typeof opts === 'function') { cb = opts; opts = undefined; }",
+        "  asyncCb(fsObj.mkdtempSync, [prefix], cb);",
+        "};",
+        "fsObj.utimes = function(p, at, mt, cb) { asyncCb(fsObj.utimesSync, [p, at, mt], cb); };",
+        "fsObj.open = function(p, flags, mode, cb) {",
+        "  if (typeof flags === 'function') { cb = flags; flags = 'r'; mode = undefined; }",
+        "  else if (typeof mode === 'function') { cb = mode; mode = undefined; }",
+        "  asyncCb(fsObj.openSync, [p, flags, mode], cb);",
+        "};",
+        "fsObj.read = function(fd, buf, off, len, pos, cb) {",
+        "  if (typeof off === 'function') { cb = off; off = 0; len = buf.byteLength; pos = null; }",
+        "  setImmediate(function() {",
+        "    try { var n = fsObj.readSync(fd, buf, off, len, pos); cb(null, n, buf); }",
+        "    catch (e) { cb(e); }",
+        "  });",
+        "};",
+        "fsObj.write = function(fd, data, off, len, pos, cb) {",
+        "  if (typeof off === 'function') { cb = off; off = 0; len = undefined; pos = null; }",
+        "  else if (typeof len === 'function') { cb = len; len = undefined; pos = null; }",
+        "  else if (typeof pos === 'function') { cb = pos; pos = null; }",
+        "  setImmediate(function() {",
+        "    try { var n = fsObj.writeSync(fd, data, off, len, pos); cb(null, n, data); }",
+        "    catch (e) { cb(e); }",
+        "  });",
+        "};",
+        "fsObj.close = function(fd, cb) { asyncCb(fsObj.closeSync, [fd], cb); };",
+        "fsObj.fsync = function(fd, cb) { asyncCb(fsObj.fsyncSync, [fd], cb); };",
+        "",
+        "// FileHandle & fs.promises",
+        "class FileHandle {",
+        "  constructor(fd) { this.fd = fd; this._closed = false; }",
+        "  async read(buffer, offset, length, position) {",
+        "    var off = offset || 0;",
+        "    var len = length !== undefined ? length : (buffer.byteLength - off);",
+        "    var n = await asyncP(fsObj.readSync, [this.fd, buffer, off, len, position]);",
+        "    return { bytesRead: n, buffer: buffer };",
+        "  }",
+        "  async write(data, offset, length, position) {",
+        "    var n = await asyncP(fsObj.writeSync, [this.fd, data, offset, length, position]);",
+        "    return { bytesWritten: n, buffer: data };",
+        "  }",
+        "  async readFile(opts) {",
+        "    var st = fsObj.fstatSync(this.fd);",
+        "    var buf = Buffer.alloc(st.size);",
+        "    if (st.size > 0) fsObj.readSync(this.fd, buf, 0, st.size, 0);",
+        "    var enc = typeof opts === 'string' ? opts : (opts && opts.encoding);",
+        "    return enc ? buf.toString(enc) : buf;",
+        "  }",
+        "  async writeFile(data, opts) {",
+        "    var enc = typeof opts === 'string' ? opts : (opts && opts.encoding);",
+        "    var buf = typeof data === 'string' ? Buffer.from(data, enc || 'utf8') : data;",
+        "    fsObj.ftruncateSync(this.fd, 0);",
+        "    await asyncP(fsObj.writeSync, [this.fd, buf, 0, buf.byteLength, 0]);",
+        "  }",
+        "  async stat() { return await asyncP(fsObj.fstatSync, [this.fd]); }",
+        "  async truncate(len) { await asyncP(fsObj.ftruncateSync, [this.fd, len || 0]); }",
+        "  async sync() { await asyncP(fsObj.fsyncSync, [this.fd]); }",
+        "  async close() {",
+        "    if (this._closed) return;",
+        "    this._closed = true;",
+        "    await asyncP(fsObj.closeSync, [this.fd]);",
+        "  }",
+        "}",
+        "var promises = {",
+        "  constants: constants,",
+        "  readFile: function(p, o) { return asyncP(fsObj.readFileSync, [p, o]); },",
+        "  writeFile: function(p, d, o) { return asyncP(fsObj.writeFileSync, [p, d, o]); },",
+        "  appendFile: function(p, d, o) { return asyncP(fsObj.appendFileSync, [p, d, o]); },",
+        "  copyFile: function(s, d, m) { return asyncP(fsObj.copyFileSync, [s, d, m]); },",
+        "  rename: function(o, n) { return asyncP(fsObj.renameSync, [o, n]); },",
+        "  unlink: function(p) { return asyncP(fsObj.unlinkSync, [p]); },",
+        "  rm: function(p, o) { return asyncP(fsObj.rmSync, [p, o]); },",
+        "  mkdir: function(p, o) { return asyncP(fsObj.mkdirSync, [p, o]); },",
+        "  rmdir: function(p, o) { return asyncP(fsObj.rmdirSync, [p, o]); },",
+        "  readdir: function(p, o) { return asyncP(fsObj.readdirSync, [p, o]); },",
+        "  stat: function(p, o) { return asyncP(fsObj.statSync, [p, o]); },",
+        "  lstat: function(p, o) { return asyncP(fsObj.lstatSync, [p, o]); },",
+        "  access: function(p, m) { return asyncP(fsObj.accessSync, [p, m]); },",
+        "  realpath: function(p) { return asyncP(fsObj.realpathSync, [p]); },",
+        "  readlink: function(p) { return asyncP(fsObj.readlinkSync, [p]); },",
+        "  symlink: function(t, p) { return asyncP(fsObj.symlinkSync, [t, p]); },",
+        "  link: function(o, n) { return asyncP(fsObj.linkSync, [o, n]); },",
+        "  chmod: function(p, m) { return asyncP(fsObj.chmodSync, [p, m]); },",
+        "  truncate: function(p, l) { return asyncP(fsObj.truncateSync, [p, l]); },",
+        "  mkdtemp: function(p) { return asyncP(fsObj.mkdtempSync, [p]); },",
+        "  utimes: function(p, a, m) { return asyncP(fsObj.utimesSync, [p, a, m]); },",
+        "  open: async function(p, flags, mode) {",
+        "    var fd = await asyncP(fsObj.openSync, [p, flags, mode]);",
+        "    return new FileHandle(fd);",
+        "  }",
+        "};",
+        "promises.default = promises;",
+        "fsObj.promises = promises;",
+        "",
+        "// createReadStream / createWriteStream",
+        "fsObj.createReadStream = function(p, opts) {",
+        "  opts = typeof opts === 'string' ? { encoding: opts } : (opts || {});",
+        "  var hwm = opts.highWaterMark || 65536;",
+        "  var autoClose = opts.autoClose !== false;",
+        "  var pos = typeof opts.start === 'number' ? opts.start : 0;",
+        "  var end = typeof opts.end === 'number' ? opts.end : Infinity;",
+        "  var fd = typeof opts.fd === 'number' ? opts.fd : null;",
+        "  var opened = false;",
+        "  var rs = new Readable({ highWaterMark: hwm, encoding: opts.encoding, autoDestroy: autoClose });",
+        "  rs.path = p;",
+        "  rs.bytesRead = 0;",
+        "  function ensureOpen() {",
+        "    if (opened) return true;",
+        "    opened = true;",
+        "    if (fd === null) {",
+        "      try { fd = fsObj.openSync(p, opts.flags || 'r'); }",
+        "      catch (e) { rs.destroy(e); return false; }",
+        "    }",
+        "    rs.emit('open', fd);",
+        "    rs.emit('ready');",
+        "    return true;",
+        "  }",
+        "  rs._read = function(size) {",
+        "    if (!ensureOpen()) return;",
+        "    if (pos > end) { rs.push(null); return; }",
+        "    var toRead = Math.min(size || hwm, end === Infinity ? (size || hwm) : (end - pos + 1));",
+        "    var buf = Buffer.alloc(toRead);",
+        "    try {",
+        "      var n = fsObj.readSync(fd, buf, 0, toRead, pos);",
+        "      if (n <= 0) { rs.push(null); return; }",
+        "      pos += n;",
+        "      rs.bytesRead += n;",
+        "      rs.push(n === toRead ? buf : buf.subarray(0, n));",
+        "    } catch (e) {",
+        "      rs.destroy(e);",
+        "    }",
+        "  };",
+        "  rs._destroy = function(err, cb) {",
+        "    if (autoClose && fd !== null) {",
+        "      var cfd = fd; fd = null;",
+        "      try { fsObj.closeSync(cfd); } catch (e) {}",
+        "    }",
+        "    cb(err);",
+        "  };",
+        "  return rs;",
+        "};",
+        "fsObj.createWriteStream = function(p, opts) {",
+        "  opts = typeof opts === 'string' ? { encoding: opts } : (opts || {});",
+        "  var autoClose = opts.autoClose !== false;",
+        "  var fd = typeof opts.fd === 'number' ? opts.fd : null;",
+        "  var opened = false;",
+        "  var ws = new Writable({ highWaterMark: opts.highWaterMark || 16384, autoDestroy: autoClose });",
+        "  ws.path = p;",
+        "  ws.bytesWritten = 0;",
+        "  function ensureOpen() {",
+        "    if (opened) return true;",
+        "    opened = true;",
+        "    if (fd === null) {",
+        "      try { fd = fsObj.openSync(p, opts.flags || 'w', opts.mode !== undefined ? opts.mode : 0o666); }",
+        "      catch (e) { return e; }",
+        "    }",
+        "    ws.emit('open', fd);",
+        "    ws.emit('ready');",
+        "    return true;",
+        "  }",
+        "  ws._write = function(chunk, enc, cb) {",
+        "    var o = ensureOpen();",
+        "    if (o !== true) { cb(o); return; }",
+        "    try {",
+        "      var buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, enc || opts.encoding || 'utf8');",
+        "      var n = fsObj.writeSync(fd, buf, 0, buf.byteLength, null);",
+        "      ws.bytesWritten += n;",
+        "      cb();",
+        "    } catch (e) {",
+        "      cb(e);",
+        "    }",
+        "  };",
+        "  ws._final = function(cb) {",
+        "    var o = ensureOpen();",
+        "    if (o !== true) { cb(o); return; }",
+        "    cb();",
+        "  };",
+        "  ws._destroy = function(err, cb) {",
+        "    if (autoClose && fd !== null) {",
+        "      var cfd = fd; fd = null;",
+        "      try { fsObj.closeSync(cfd); } catch (e) {}",
+        "    }",
+        "    cb(err);",
+        "  };",
+        "  return ws;",
+        "};",
+        "",
+        "// FSWatcher backed by Linux inotify",
+        "class FSWatcher extends EventEmitter {",
+        "  constructor(filename, opts, listener) {",
+        "    super();",
+        "    this._closed = false;",
+        "    if (typeof listener === 'function') this.on('change', listener);",
+        "    var self = this;",
+        "    this._slot = raw._watchOpen(filename, this, function(evType, fname) {",
+        "      if (!self._closed) self.emit('change', evType, fname);",
+        "    });",
+        "  }",
+        "  close() {",
+        "    if (this._closed) return;",
+        "    this._closed = true;",
+        "    if (this._slot >= 0) {",
+        "      raw._watchClose(this._slot);",
+        "      this._slot = -1;",
+        "    }",
+        "    this.emit('close');",
+        "  }",
+        "  ref() { if (!this._closed && this._slot >= 0) raw._watchRef(this._slot); return this; }",
+        "  unref() { if (!this._closed && this._slot >= 0) raw._watchUnref(this._slot); return this; }",
+        "}",
+        "fsObj.watch = function(filename, opts, listener) {",
+        "  if (typeof opts === 'function') { listener = opts; opts = {}; }",
+        "  return new FSWatcher(filename, opts || {}, listener);",
+        "};",
+        "fsObj.default = fsObj;",
+        "return fsObj;",
+        "})"
+    ]
+    return strings.join(&L, "\n")
+}
+
+fn buildRawFsObj(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    let off = node_bridge.newPlainObj(vm)
+    let rm = node_bridge.pushTempRoot(vm, node_bridge.valObj(off))
+    let l = node_bridge.asIdx(node_bridge.tempRootAt(vm, rm))
+    node_bridge.installHostMethod(vm, l, "readFileSync", node_env.NHF_FS_READ_FILE_SYNC)
+    node_bridge.installHostMethod(vm, l, "writeFileSync", node_env.NHF_FS_WRITE_FILE_SYNC)
+    node_bridge.installHostMethod(vm, l, "appendFileSync", node_env.NHF_FS_APPEND_FILE_SYNC)
+    node_bridge.installHostMethod(vm, l, "copyFileSync", node_env.NHF_FS_COPY_FILE_SYNC)
+    node_bridge.installHostMethod(vm, l, "renameSync", node_env.NHF_FS_RENAME_SYNC)
+    node_bridge.installHostMethod(vm, l, "unlinkSync", node_env.NHF_FS_UNLINK_SYNC)
+    node_bridge.installHostMethod(vm, l, "rmSync", node_env.NHF_FS_RM_SYNC)
+    node_bridge.installHostMethod(vm, l, "mkdirSync", node_env.NHF_FS_MKDIR_SYNC)
+    node_bridge.installHostMethod(vm, l, "rmdirSync", node_env.NHF_FS_RMDIR_SYNC)
+    node_bridge.installHostMethod(vm, l, "readdirSync", node_env.NHF_FS_READDIR_SYNC)
+    node_bridge.installHostMethod(vm, l, "statSync", node_env.NHF_FS_STAT_SYNC)
+    node_bridge.installHostMethod(vm, l, "lstatSync", node_env.NHF_FS_LSTAT_SYNC)
+    node_bridge.installHostMethod(vm, l, "fstatSync", node_env.NHF_FS_FSTAT_SYNC)
+    node_bridge.installHostMethod(vm, l, "existsSync", node_env.NHF_FS_EXISTS_SYNC)
+    node_bridge.installHostMethod(vm, l, "accessSync", node_env.NHF_FS_ACCESS_SYNC)
+    node_bridge.installHostMethod(vm, l, "realpathSync", node_env.NHF_FS_REALPATH_SYNC)
+    node_bridge.installHostMethod(vm, l, "readlinkSync", node_env.NHF_FS_READLINK_SYNC)
+    node_bridge.installHostMethod(vm, l, "symlinkSync", node_env.NHF_FS_SYMLINK_SYNC)
+    node_bridge.installHostMethod(vm, l, "linkSync", node_env.NHF_FS_LINK_SYNC)
+    node_bridge.installHostMethod(vm, l, "chmodSync", node_env.NHF_FS_CHMOD_SYNC)
+    node_bridge.installHostMethod(vm, l, "truncateSync", node_env.NHF_FS_TRUNCATE_SYNC)
+    node_bridge.installHostMethod(vm, l, "ftruncateSync", node_env.NHF_FS_FTRUNCATE_SYNC)
+    node_bridge.installHostMethod(vm, l, "mkdtempSync", node_env.NHF_FS_MKDTEMP_SYNC)
+    node_bridge.installHostMethod(vm, l, "utimesSync", node_env.NHF_FS_UTIMES_SYNC)
+    node_bridge.installHostMethod(vm, l, "openSync", node_env.NHF_FS_OPEN_SYNC)
+    node_bridge.installHostMethod(vm, l, "readSync", node_env.NHF_FS_READ_SYNC)
+    node_bridge.installHostMethod(vm, l, "writeSync", node_env.NHF_FS_WRITE_SYNC)
+    node_bridge.installHostMethod(vm, l, "closeSync", node_env.NHF_FS_CLOSE_SYNC)
+    node_bridge.installHostMethod(vm, l, "fsyncSync", node_env.NHF_FS_FSYNC_SYNC)
+    node_bridge.installHostMethod(vm, l, "_watchOpen", node_env.NHF_FS_WATCH_OPEN)
+    node_bridge.installHostMethod(vm, l, "_watchClose", node_env.NHF_FS_WATCH_CLOSE)
+    node_bridge.installHostMethod(vm, l, "_watchRef", node_env.NHF_FS_WATCH_REF)
+    node_bridge.installHostMethod(vm, l, "_watchUnref", node_env.NHF_FS_WATCH_UNREF)
+    let out = node_bridge.tempRootAt(vm, rm)
+    node_bridge.popTempRootsTo(vm, rm)
+    return out
+}
+
+pub fn ensureFsModule(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    let key = "cjs:fs"
+    var hid = -1
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) == 0 { return }
+        match slot[0].builtinMods.get(&key) { Some(id) { hid = id } None {} }
+    })
+    if hid >= 0 { return node_env.getEnvHandle(hid) }
+
+    let rawV = buildRawFsObj(vm)
+    let rmRaw = node_bridge.pushTempRoot(vm, rawV)
+    let eeC = node_events.ensureEventEmitter(vm)
+    let rmEe = node_bridge.pushTempRoot(vm, eeC)
+    let stMod = node_stream.ensureStreamModule(vm)
+    let rmSt = node_bridge.pushTempRoot(vm, stMod)
+    let bufC = node_buffer.ensureBuffer(vm)
+    let rmBuf = node_bridge.pushTempRoot(vm, bufC)
+
+    let src = fsJsWrapperSource()
+    var factory = node_bridge.JS_UNDEF
+    match node_bridge.compileEvalExpr(vm, &src, "node:fs") {
+        Ok(f) { factory = f }
+        Err(msg) {
+            node_bridge.popTempRootsTo(vm, rmRaw)
+            return node_bridge.throwErr(vm, "node:fs init failed: " + msg)
+        }
+    }
+    let rmF = node_bridge.pushTempRoot(vm, factory)
+    var callArgs: []node_bridge.JsVal = [
+        node_bridge.tempRootAt(vm, rmRaw),
+        node_bridge.tempRootAt(vm, rmEe),
+        node_bridge.tempRootAt(vm, rmSt),
+        node_bridge.tempRootAt(vm, rmBuf)
+    ]
+    var modVal = node_bridge.JS_UNDEF
+    match node_bridge.callVal(vm, node_bridge.tempRootAt(vm, rmF), node_bridge.JS_UNDEF, &callArgs) {
+        Ok(v) { modVal = v }
+        Err(msg) {
+            node_bridge.popTempRootsTo(vm, rmRaw)
+            return node_bridge.throwErr(vm, "node:fs init failed: " + msg)
+        }
+    }
+    let rmM = node_bridge.pushTempRoot(vm, modVal)
+    let newHid = node_env.allocEnvHandle(node_bridge.tempRootAt(vm, rmM))
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { slot[0].builtinMods.put(key.clone(), newHid) }
+    })
+    let out = node_bridge.tempRootAt(vm, rmM)
+    node_bridge.popTempRootsTo(vm, rmRaw)
+    return out
+}
+
+pub fn installFsPromisesModule(vm: mut &node_bridge.Vm): node_bridge.JsVal {
+    let f = ensureFsModule(vm)
+    if !node_bridge.isObj(f) { return node_bridge.JS_UNDEF }
+    return node_bridge.getProp(vm, node_bridge.asIdx(f), node_bridge.internProp(vm, "promises"))
+}

@@ -15,6 +15,95 @@ import "task"
 import "./node_bridge"
 import "./node_env"
 
+extern "c" fn cReadWatchLoop(fd: int, buf: mut &[byte], n: int): int as "lxl_read"
+
+fn readU32LeLoop(buf: &[byte], off: int): int {
+    return int(buf[off]) | (int(buf[off + 1]) << 8) | (int(buf[off + 2]) << 16) | (int(buf[off + 3]) << 24)
+}
+
+fn pollFsWatchers(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge.Jit): Result[bool, str] {
+    var hasAny = false
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 && len(slot[0].watchers) > 0 { hasAny = true }
+    })
+    if !hasAny { return Ok(false) }
+
+    var firedAny = false
+    var firstErr = ""
+    var hasErr = false
+    var wCount = 0
+    node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+        if len(slot) > 0 { wCount = len(slot[0].watchers) }
+    })
+    var buf = array(4096, byte(0))
+    for wi in 0..wCount {
+        var fd = -1
+        var cbV = node_bridge.JS_UNDEF
+        var fallbackName = ""
+        node_env.withActiveEnv(fn(slot: mut &[]node_env.NodeEnv) {
+            if len(slot) == 0 || wi >= len(slot[0].watchers) { return }
+            let w = &slot[0].watchers[wi]
+            if w.alive && w.fd >= 0 {
+                fd = w.fd
+                if w.cbHandle >= 0 { cbV = slot[0].getHandle(w.cbHandle) }
+                fallbackName = w.path.clone()
+            }
+        })
+        if fd < 0 { continue }
+        while true {
+            let n = cReadWatchLoop(fd, mut &buf, len(&buf))
+            if n <= 0 { break }
+            var off = 0
+            while off + 16 <= n {
+                let mask = readU32LeLoop(&buf, off + 4)
+                let nameLen = readU32LeLoop(&buf, off + 12)
+                var fname = ""
+                if nameLen > 0 && off + 16 + nameLen <= n {
+                    var end = off + 16
+                    let lim = off + 16 + nameLen
+                    while end < lim && buf[end] != byte(0) { end += 1 }
+                    if end > off + 16 { fname = strFromBytes(&buf[off + 16..end]) }
+                } else {
+                    var lastSlash = -1
+                    for j in 0..len(&fallbackName) {
+                        if strByte(&fallbackName, j) == byte('/') { lastSlash = j }
+                    }
+                    fname = if lastSlash >= 0 { fallbackName[lastSlash + 1..len(&fallbackName)].clone() } else { fallbackName.clone() }
+                }
+                off += 16 + nameLen
+                // IN_CREATE(256)|IN_DELETE(512)|IN_DELETE_SELF(1024)|IN_MOVE_SELF(2048)|IN_MOVED_FROM(64)|IN_MOVED_TO(128)
+                let evType = if (mask & 4032) != 0 { "rename" } else { "change" }
+                if node_bridge.isCallable(vm, cbV) {
+                    firedAny = true
+                    let rmCb = node_bridge.pushTempRoot(vm, cbV)
+                    let evV = node_bridge.newStr(vm, evType)
+                    let rmEv = node_bridge.pushTempRoot(vm, evV)
+                    let fnV = node_bridge.newStrOwned(vm, fname)
+                    var callArgs: []node_bridge.JsVal = [node_bridge.tempRootAt(vm, rmEv), fnV]
+                    node_bridge.clearExc(vm)
+                    let res = node_bridge.callFn(vm, useJit, jit, node_bridge.tempRootAt(vm, rmCb), node_bridge.JS_UNDEF, &callArgs)
+                    node_bridge.popTempRootsTo(vm, rmCb)
+                    match res {
+                        Ok(_) {}
+                        Err(msg) {
+                            if !envIsExiting() {
+                                match handleUncaughtError(vm, useJit, jit, &msg) {
+                                    Ok(_) {}
+                                    Err(e) { firstErr = e; hasErr = true; break }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if hasErr || envIsExiting() { break }
+        }
+        if hasErr || envIsExiting() { break }
+    }
+    if hasErr { return Err(firstErr) }
+    return Ok(firedAny)
+}
+
 // ---------------------------------------------------------------- Binary Min-Heap on (dueNs, seq)
 
 fn heapLess(a: node_env.TimerHeapItem, b: node_env.TimerHeapItem): bool {
@@ -781,7 +870,20 @@ pub fn runEventLoop(vm: mut &node_bridge.Vm, useJit: bool, jit: mut &node_bridge
             }
             if hasErr || envIsExiting() { break }
 
-            // 3. Async I/O completions hook (Phases 3 & 4 push into env.pendingIo)
+            // 3. Async I/O completions hook (Phases 3 & 4 push into env.pendingIo + inotify watchers)
+            match pollFsWatchers(vm, useJit, jit) {
+                Ok(fired) {
+                    if fired {
+                        beforeExitEmitted = false
+                        match drainNextTicksAndMicrotasks(vm, useJit, jit) {
+                            Ok(_) {}
+                            Err(e) { firstErr = e; hasErr = true; break }
+                        }
+                    }
+                }
+                Err(e) { firstErr = e; hasErr = true; break }
+            }
+            if hasErr || envIsExiting() { break }
             while true {
                 var hasIo = false
                 var ioFn = node_bridge.JS_UNDEF
