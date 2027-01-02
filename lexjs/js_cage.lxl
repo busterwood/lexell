@@ -30,6 +30,8 @@ extern "c" fn cPeekI32(p: ptr, i: int): int as "lxllib_peek_i32"
 extern "c" fn cPokeI32(p: ptr, i: int, v: int) as "lxllib_poke_i32"
 extern "c" fn cPeekPtr(p: ptr, i: int): ptr as "lxllib_peek_ptr"
 extern "c" fn cPokePtr(p: ptr, i: int, v: ptr) as "lxllib_poke_ptr"
+extern "c" fn cPeekU64(p: ptr, i: int): u64 as "lxllib_peek_u64"
+extern "c" fn cPokeU64(p: ptr, i: int, v: u64) as "lxllib_poke_u64"
 extern "c" fn cPtrAddr(p: ptr): int as "lxllib_ptr_addr"
 extern "c" fn cBytesAddr(s: &[byte]): int as "lxllib_i32_addr"
 extern "c" fn cMemset(dst: ptr, v: int, n: int): ptr as "memset"
@@ -59,15 +61,8 @@ const GC_SCRATCH_SWEEP_ZERO_BLKS_IDX: int = 393 // gcScratch u32[393]: zeroBlks 
 const GC_SCRATCH_SWEEP_SYNC_HI_IDX: int = 394 // gcScratch u32[394]: syncNewHiBlk for in-flight WCMD_SWEEP_IMMIX
 
 pub fn peekI32(p: ptr, i: int): int { return cPeekI32(p, i) }
-pub fn peekU64(p: ptr, qIdx: int): u64 {
-    let w = qIdx << 1
-    return u64(cPeekI32(p, w) & 0xFFFFFFFF) | (u64(cPeekI32(p, w | 1) & 0xFFFFFFFF) << 32)
-}
-pub fn pokeU64(p: ptr, qIdx: int, v: u64) {
-    let w = qIdx << 1
-    cPokeI32(p, w, int(v & u64(0xFFFFFFFF)))
-    cPokeI32(p, w | 1, int(v >> 32))
-}
+pub fn peekU64(p: ptr, qIdx: int): u64 { return cPeekU64(p, qIdx) }
+pub fn pokeU64(p: ptr, qIdx: int, v: u64) { cPokeU64(p, qIdx, v) }
 pub fn pokePtrOff(p: ptr, byteOff: u32, v: ptr) { cPokePtr(p, int(byteOff >> 3), v) }
 
 pub fn allocNativeBuf(bytes: int): ptr {
@@ -179,7 +174,8 @@ pub const CAGE_GEN_RESUME_IP_OFF: u32    = 0x0001B604
 pub const CAGE_GEN_ENTRY_ACC_OFF: u32    = 0x0001B608
 pub const CAGE_GEN_PROTO_DIRTY_OFF: u32  = 0x0001B610
 pub const CAGE_RE_PROTO_DIRTY_OFF: u32   = 0x0001B614
-pub const CAGE_ARR_BAG_ITER_DIRTY_OFF: u32 = 0x0001B618
+pub const CAGE_BOOL_PROTO_DIRTY_OFF: u32 = 0x0001B618
+pub const CAGE_ARR_BAG_ITER_DIRTY_OFF: u32 = 0x0001B61C
 pub const WP_KIND_SLOT_REP: u64          = 1
 pub const WP_KIND_NOT_NUM: u64           = 2
 pub const WP_KIND_FT_BUCKET: u64         = 3
@@ -588,6 +584,10 @@ pub type Heap = record {
     pub crumbBytes: u32
     pub crumbUnits: int           // its length in UTF-16 units
     pub crumbs: []int             // for every CRUMB_UNITS UTF-16 units, (unit << 32) | byte offset
+    pub crumb2Val: u64            // 2nd LRU crumb slot (avoids thrashing when alternating 2 large UTF-8 strings)
+    pub crumb2Bytes: u32
+    pub crumb2Units: int
+    pub crumbs2: []int
     pub lastUtf8Val: u64
     pub lastUtf8ByteLen: u32
     pub lastUtf8CuLen: int
@@ -977,7 +977,7 @@ pub fn newHeap(): Heap {
         symHashes: withCapacity(128),
         symIntern: newSecureMap(),
         heapStrs: withCapacity(4096),
-        crumbVal: u64(0), crumbBytes: u32(0), crumbUnits: 0, crumbs: [], lastUtf8Val: u64(0),
+        crumbVal: u64(0), crumbBytes: u32(0), crumbUnits: 0, crumbs: [], crumb2Val: u64(0), crumb2Bytes: u32(0), crumb2Units: 0, crumbs2: [], lastUtf8Val: u64(0),
         lastUtf8ByteLen: u32(0),
         lastUtf8CuLen: -1,
         lastUtf8Cu: 0,
@@ -1355,15 +1355,16 @@ fn (h: mut &Heap) putMegaPropRaw(shapeId: u32, symId: u32, meta: u64, proto: boo
 
 pub fn (h: mut &Heap) putMegaPropOwn(shapeId: u32, symId: u32, slotIdx: int) {
     if isNull(h.megaProp) || shapeId == u32(0) || shapeId == SCHEMA_DICT || slotIdx < 0 || slotIdx >= 65000 { return }
+    var loadOnly = false
     if int(shapeId) < len(h.schemas) {
-        // Stores use these entries too.
-        if (h.schemas[int(shapeId)].flags & (SFLAG_FROZEN | SFLAG_IS_PROTO)) != u16(0) { return }
-        if (h.schemas[int(shapeId)].extra & SEXTRA_READONLY) != byte(0) && (h.schemaAttr(shapeId, slotIdx) & PATTR_READONLY) != byte(0) { return }
+        // Stores reject upper32 >= 2 (`loadOnly`), so proto/frozen/readonly schemas still accelerate loads & megaMeth!
+        if (h.schemas[int(shapeId)].flags & (SFLAG_FROZEN | SFLAG_IS_PROTO)) != u16(0) { loadOnly = true }
+        else if (h.schemas[int(shapeId)].extra & SEXTRA_READONLY) != byte(0) && (h.schemaAttr(shapeId, slotIdx) & PATTR_READONLY) != byte(0) { loadOnly = true }
     }
     let fl = if int(shapeId) < len(h.schemas) { h.schemas[int(shapeId)].flags } else { SFLAG_HAS_ACC | SFLAG_HAS_CAP3 }
-    // upper32==0 marks inline no-accessor own slots (0..6): slots 0..2 need zero cap check; slots 3..6 check AUX_FLAG_CAP7 inline!
-    let fastInl = slotIdx < 7 && (fl & SFLAG_HAS_ACC) == u16(0)
-    h.putMegaPropRaw(shapeId, symId, u64(slotIdx) | (if fastInl { u64(0) } else { u64(1) << 32 }), false)
+    // upper32==0: writable inline no-acc (0..6); upper32==1: writable overflow/acc; upper32==2: load-only (proto/frozen/readonly)!
+    let hi: u64 = if loadOnly { u64(2) << 32 } else if slotIdx < 7 && (fl & SFLAG_HAS_ACC) == u16(0) { u64(0) } else { u64(1) << 32 }
+    h.putMegaPropRaw(shapeId, symId, u64(slotIdx) | hi, false)
 }
 
 pub fn (h: mut &Heap) markProtoChainInMega(shapeId: u32, stopAt: u32) {
@@ -1779,6 +1780,11 @@ pub fn (h: mut &Heap) clearEnumCache() {
     if !isNull(h.cage) { h.writeU32(CAGE_FORIN_SHAPE_OFF, js_val.NO_SHAPE) }
 }
 
+pub fn (h: mut &Heap) clearMegaMethOnly() {
+    if !h.megaPropMethDirty && !h.megaProtoDirty { return }
+    if !isNull(h.megaMeth) { let _z2 = cMemset(h.megaMeth, 0, MEGA_CACHE_BYTES) }
+}
+
 pub fn (h: mut &Heap) clearMegaPropMeth(clearEnum: bool) {
     if clearEnum { h.clearEnumCache() }
     if !h.megaPropMethDirty && !h.megaProtoDirty { return }
@@ -2025,13 +2031,11 @@ pub fn (h: mut &Heap) writeU32(off: u32, v: u32) {
 }
 
 pub fn (h: &Heap) readU64(off: u32): u64 {
-    return js_val.intBitsToU64(cPtrAddr(cPeekPtr(h.cage, int(off >> 3))))
+    return cPeekU64(h.cage, int(off >> 3))
 }
 
 pub fn (h: mut &Heap) writeU64(off: u32, v: u64) {
-    let w = int(off >> 2)
-    cPokeI32(h.cage, w, int(v & u64(0xFFFFFFFF)))
-    cPokeI32(h.cage, w | 1, int(v >> 32))
+    cPokeU64(h.cage, int(off >> 3), v)
 }
 
 pub fn (h: &Heap) cellShape(off: u32): u32 { return u32(cPeekI32(h.cage, int(off >> 2)) & 0xFFFFFFFF) }
@@ -2073,13 +2077,11 @@ pub fn (h: mut &Heap) setCellAuxOff(off: u32, auxOff: u32) {
 
 // Pitfall #4: Strictly 8-byte-aligned JsVal slot indexing into inline_props[0..6]
 pub fn (h: &Heap) readInlineProp(off: u32, slot: int): js_val.JsVal {
-    return js_val.intBitsToU64(cPtrAddr(cPeekPtr(h.cage, int(off >> 3) + 1 + slot)))
+    return cPeekU64(h.cage, int(off >> 3) + 1 + slot)
 }
 
 pub fn (h: mut &Heap) writeInlineProp(off: u32, slot: int, v: js_val.JsVal) {
-    let w = int(off >> 2) + 2 + (slot << 1)
-    cPokeI32(h.cage, w, int(v & u64(0xFFFFFFFF)))
-    cPokeI32(h.cage, w | 1, int(v >> 32))
+    cPokeU64(h.cage, int(off >> 3) + 1 + slot, v)
     if (v >> 48) >= u64(js_val.TAG16_OBJ) { h.cardMarkIfOld(off, v) }
 }
 
@@ -2762,7 +2764,7 @@ pub fn (h: mut &Heap) flushJitRopes(refill: bool) {
                 }
             }
         }
-        h.lastUtf8Val = u64(0); h.crumbVal = u64(0)
+        h.lastUtf8Val = u64(0); h.crumbVal = u64(0); h.crumb2Val = u64(0)
         cPokeI32(h.jitRopePool, 3, cnt)
     }
     if !refill {
@@ -3604,10 +3606,12 @@ pub fn (h: mut &Heap) strUtf16Len(v: js_val.JsVal): int {
             let w1 = peekU64(h.hstrFlat, slot * 2 + 1)
             let tag = w1 >> 62
             if tag == u64(1) || tag == u64(2) { return int(w1 & u64(0x3FFFFFFF)) }
+            if (w1 >> 32) == u64(1) { return if (w1 & u64(0xFFFFFFFF)) > u64(0xFFFF) { 2 } else { 1 } }
         }
     }
     let bl = u32(h.strByteLen(v))
     if h.crumbVal == v && h.crumbBytes == bl { return h.crumbUnits }
+    if h.crumb2Val == v && h.crumb2Bytes == bl { return h.crumb2Units }
     if h.lastUtf8Val == v && h.lastUtf8ByteLen == bl && h.lastUtf8CuLen >= 0 {
         return h.lastUtf8CuLen
     }
@@ -3693,19 +3697,20 @@ fn utf16UnitsBetween(s: &str, from: int, bytePos: int): int {
     return cu
 }
 
-const CRUMB_UNITS: int = 1024
+const CRUMB_UNITS: int = 256
 const CRUMB_MIN_BYTES: int = 4096
 
 // The string `v` changed or is gone: what is remembered of its UTF-16 positions no longer holds.
 fn (h: mut &Heap) forgetUtf8(v: js_val.JsVal) {
     if h.lastUtf8Val == v { h.lastUtf8Val = u64(0) }
     if h.crumbVal == v { h.crumbVal = u64(0) }
+    if h.crumb2Val == v { h.crumb2Val = u64(0) }
 }
 
 // Records where every CRUMB_UNITS units of `v`, whose text is `s`, start, so that finding a position
 // walks at most that far. Short strings are walked from their start.
 fn (h: mut &Heap) layCrumbs(v: js_val.JsVal, s: &str) {
-    if len(s) < CRUMB_MIN_BYTES || (h.crumbVal == v && int(h.crumbBytes) == len(s)) { return }
+    if len(s) < CRUMB_MIN_BYTES || (h.crumbVal == v && int(h.crumbBytes) == len(s)) || (h.crumb2Val == v && int(h.crumb2Bytes) == len(s)) { return }
     var out: []int = [0]
     var cu = 0
     var i = 0
@@ -3717,21 +3722,26 @@ fn (h: mut &Heap) layCrumbs(v: js_val.JsVal, s: &str) {
         if i < len(s) { append(mut &out, (cu << 32) | i) }
     }
     let end = out[len(out) - 1]
+    h.crumb2Val = h.crumbVal; h.crumb2Bytes = h.crumbBytes; h.crumb2Units = h.crumbUnits; h.crumbs2 = h.crumbs.clone()
     h.crumbUnits = (end >> 32) + utf16UnitsBetween(s, end & 0xFFFFFFFF, len(s))
     h.crumbs = out; h.crumbVal = v; h.crumbBytes = u32(len(s))
 }
 
 // The last crumb at or before `target`, a unit or (byBytes) a byte offset; 0 when `v` has none.
 fn (h: &Heap) crumbBefore(v: js_val.JsVal, s: &str, target: int, byBytes: bool): int {
-    if len(s) < CRUMB_MIN_BYTES || h.crumbVal != v || int(h.crumbBytes) != len(s) { return 0 }
+    if len(s) < CRUMB_MIN_BYTES { return 0 }
+    let hit1 = h.crumbVal == v && int(h.crumbBytes) == len(s)
+    let hit2 = !hit1 && h.crumb2Val == v && int(h.crumb2Bytes) == len(s)
+    if !hit1 && !hit2 { return 0 }
+    let arr: &[]int = if hit1 { &h.crumbs } else { &h.crumbs2 }
     var lo = 0
-    var hi = len(h.crumbs) - 1
+    var hi = len(arr) - 1
     while lo < hi {
         let mid = (lo + hi + 1) >> 1
-        let at = if byBytes { h.crumbs[mid] & 0xFFFFFFFF } else { h.crumbs[mid] >> 32 }
+        let at = if byBytes { arr[mid] & 0xFFFFFFFF } else { arr[mid] >> 32 }
         if at <= target { lo = mid } else { hi = mid - 1 }
     }
-    return h.crumbs[lo]
+    return arr[lo]
 }
 
 fn (h: &Heap) seekUnit(v: js_val.JsVal, s: &str, unit: int): int {
@@ -3741,24 +3751,28 @@ fn (h: &Heap) seekUnit(v: js_val.JsVal, s: &str, unit: int): int {
 
 // The byte offset in `s`, the text of string `v`, of UTF-16 index `unit`; and the other way round.
 pub fn (h: mut &Heap) unitToByte(v: js_val.JsVal, s: &str, unit: int): int {
-    h.layCrumbs(v, s)
+    if unit <= 0 { return 0 }
+    if unit > CRUMB_UNITS { h.layCrumbs(v, s) }
     return h.seekUnit(v, s, unit)
 }
 pub fn (h: mut &Heap) byteToUnit(v: js_val.JsVal, s: &str, bytePos: int): int {
-    h.layCrumbs(v, s)
+    if bytePos <= 0 { return 0 }
+    if bytePos > CRUMB_UNITS { h.layCrumbs(v, s) }
     let c = h.crumbBefore(v, s, bytePos, true)
     return (c >> 32) + utf16UnitsBetween(s, c & 0xFFFFFFFF, bytePos)
 }
 
 pub fn (h: mut &Heap) strUnitToByte(v: js_val.JsVal, unit: int): int {
-    h.layCrumbsOf(v)
+    if unit <= 0 { return 0 }
+    if unit > CRUMB_UNITS { h.layCrumbsOf(v) }
     let id = int(js_val.hstrId(v))
     let s: &str = if js_val.hstrIsHeap(v) { &h.heapStrs[id].text } else { &h.symNames[id] }
     return h.seekUnit(v, s, unit)
 }
 
 pub fn (h: mut &Heap) strByteToUnit(v: js_val.JsVal, bytePos: int): int {
-    h.layCrumbsOf(v)
+    if bytePos <= 0 { return 0 }
+    if bytePos > CRUMB_UNITS { h.layCrumbsOf(v) }
     let id = int(js_val.hstrId(v))
     let s: &str = if js_val.hstrIsHeap(v) { &h.heapStrs[id].text } else { &h.symNames[id] }
     let c = h.crumbBefore(v, s, bytePos, true)
@@ -3769,7 +3783,7 @@ fn (h: mut &Heap) layCrumbsOf(v: js_val.JsVal) {
     let id = int(js_val.hstrId(v))
     let isHeap = js_val.hstrIsHeap(v)
     let n = if isHeap { len(h.heapStrs[id].text) } else { len(h.symNames[id]) }
-    if n < CRUMB_MIN_BYTES || (h.crumbVal == v && int(h.crumbBytes) == n) { return }
+    if n < CRUMB_MIN_BYTES || (h.crumbVal == v && int(h.crumbBytes) == n) || (h.crumb2Val == v && int(h.crumb2Bytes) == n) { return }
     var out: []int = [0]
     var cu = 0
     var i = 0
@@ -3785,6 +3799,7 @@ fn (h: mut &Heap) layCrumbsOf(v: js_val.JsVal) {
         let end = out[len(out) - 1]
         endUnits = (end >> 32) + utf16UnitsBetween(s, end & 0xFFFFFFFF, n)
     }
+    h.crumb2Val = h.crumbVal; h.crumb2Bytes = h.crumbBytes; h.crumb2Units = h.crumbUnits; h.crumbs2 = h.crumbs.clone()
     h.crumbUnits = endUnits
     h.crumbs = out; h.crumbVal = v; h.crumbBytes = u32(n)
 }
@@ -3799,6 +3814,28 @@ pub fn (h: mut &Heap) utf16Find(v: js_val.JsVal, needle: &str, pos: int): int {
     let at = strings.indexOf(s, needle, h.seekUnit(v, s, pos))
     if at < 0 { return -1 }
     let c = h.crumbBefore(v, s, at, true)
+    return (c >> 32) + utf16UnitsBetween(s, c & 0xFFFFFFFF, at)
+}
+
+pub fn (h: mut &Heap) utf16FindVal(sv: js_val.JsVal, nv: js_val.JsVal, pos: int): int {
+    if !h.isUtf8Str(sv) { return -1 }
+    if js_val.isHeapStr(sv) && js_val.hstrIsHeap(sv) { h.flattenStr(sv); h.ensureFlatText(int(js_val.hstrId(sv))) }
+    if js_val.isHeapStr(nv) && js_val.hstrIsHeap(nv) { h.flattenStr(nv); h.ensureFlatText(int(js_val.hstrId(nv))) }
+    h.layCrumbsOf(sv)
+    let sid = int(js_val.hstrId(sv))
+    let s: &str = if js_val.hstrIsHeap(sv) { &h.heapStrs[sid].text } else { &h.symNames[sid] }
+    let startByte = h.seekUnit(sv, s, pos)
+    var at = -1
+    if js_val.isHeapStr(nv) {
+        let nid = int(js_val.hstrId(nv))
+        let nRef: &str = if js_val.hstrIsHeap(nv) { &h.heapStrs[nid].text } else { &h.symNames[nid] }
+        at = strings.indexOf(s, nRef, startByte)
+    } else {
+        let nOwned = js_val.inlineStrToStr(nv)
+        at = strings.indexOf(s, &nOwned, startByte)
+    }
+    if at < 0 { return -1 }
+    let c = h.crumbBefore(sv, s, at, true)
     return (c >> 32) + utf16UnitsBetween(s, c & 0xFFFFFFFF, at)
 }
 
@@ -3833,6 +3870,32 @@ pub fn (h: mut &Heap) strUtf16SliceVal(v: js_val.JsVal, a: int, b: int): js_val.
                             pay |= u64(lo) << (k * 8)
                         }
                         if allAsc { return (js_val.TAG_ISTR_BASE + (u64(ln) << 48)) | pay }
+                    }
+                    if ln == 2 {
+                        let u0 = cPeekByte(sd, base) | (cPeekByte(sd, base + 1) << 8)
+                        let u1 = cPeekByte(sd, base + 2) | (cPeekByte(sd, base + 3) << 8)
+                        if u0 >= 0xD800 && u0 <= 0xDBFF && u1 >= 0xDC00 && u1 <= 0xDFFF {
+                            let cp = 0x10000 + ((u0 - 0xD800) << 10) + (u1 - 0xDC00)
+                            let b4: []byte = [
+                                byte(0xF0 | (cp >> 18)),
+                                byte(0x80 | ((cp >> 12) & 63)),
+                                byte(0x80 | ((cp >> 6) & 63)),
+                                byte(0x80 | (cp & 63)),
+                            ]
+                            let rv = h.allocHeapStrRec(HeapString{
+                                flags: HSTR_ALIVE | HSTR_UTF8, byteLen: u32(4), hash: u32(0), extCap: u32(0),
+                                text: strFromBytes(&b4), left: js_val.JS_UNDEF, right: js_val.JS_UNDEF
+                            })
+                            if js_val.isHeapStr(rv) && js_val.hstrIsHeap(rv) && !isNull(h.hstrFlat) {
+                                let rid = int(js_val.hstrId(rv))
+                                if rid < HSTR_FLAT_HALF {
+                                    let rslot = rid + HSTR_FLAT_HALF
+                                    pokeU64(h.hstrFlat, rslot * 2, u64(0))
+                                    pokeU64(h.hstrFlat, rslot * 2 + 1, u64(cp) | (u64(1) << 32))
+                                }
+                            }
+                            return rv
+                        }
                     }
                     h.ensureRopeFlatCap(ln * 3, 0)
                     var outN = 0
@@ -3873,6 +3936,81 @@ pub fn (h: mut &Heap) strUtf16SliceVal(v: js_val.JsVal, a: int, b: int): js_val.
             }
         }
     }
+    // Fast single-pass UTF-8 slice for small flat/slice/symbol UTF-8 strings (<= 64B, e.g. UniPoker playing cards!)
+    if a >= 0 && b > a {
+        var fId = id; var fHeap = isHeap; var fOff = 0; var fLen = 0; var fOk = false
+        if !isHeap && id >= 0 && id < len(h.symNames) {
+            fLen = len(h.symNames[id]); fOk = fLen > 0 && fLen <= 64
+        } else if isHeap && id >= 0 && id < len(h.heapStrs) {
+            let fl0 = h.heapStrs[id].flags
+            if (fl0 & (HSTR_ALIVE | HSTR_ROPE | HSTR_SLICE | HSTR_UTF8)) == (HSTR_ALIVE | HSTR_UTF8) {
+                fLen = int(h.heapStrs[id].byteLen)
+                fOk = fLen > 0 && fLen <= 64 && len(h.heapStrs[id].text) == fLen
+            } else if (fl0 & (HSTR_ALIVE | HSTR_SLICE)) == (HSTR_ALIVE | HSTR_SLICE) {
+                let pv0 = h.heapStrs[id].left
+                if js_val.isHeapStr(pv0) {
+                    let pid0 = int(js_val.hstrId(pv0))
+                    let pH0 = js_val.hstrIsHeap(pv0)
+                    let pOff0 = int(js_val.asInt(h.heapStrs[id].right))
+                    let slBl = int(h.heapStrs[id].byteLen)
+                    if slBl > 0 && slBl <= 64 && pOff0 >= 0 {
+                        if !pH0 && pid0 >= 0 && pid0 < len(h.symNames) && pOff0 + slBl <= len(h.symNames[pid0]) {
+                            fId = pid0; fHeap = false; fOff = pOff0; fLen = slBl; fOk = true
+                        } else if pH0 && pid0 >= 0 && pid0 < len(h.heapStrs) && (h.heapStrs[pid0].flags & (HSTR_ALIVE | HSTR_ROPE | HSTR_SLICE)) == HSTR_ALIVE && pOff0 + slBl <= len(h.heapStrs[pid0].text) {
+                            fId = pid0; fHeap = true; fOff = pOff0; fLen = slBl; fOk = true
+                        }
+                    }
+                }
+            }
+        }
+        if fOk {
+            var ba0 = -1; var bb0 = -1; var cp0 = -1; var subS = ""
+            if true {
+                let sRef0: &str = if fHeap { &h.heapStrs[fId].text } else { &h.symNames[fId] }
+                var cu = 0; var bi = 0
+                while bi < fLen {
+                    if cu == a { ba0 = bi }
+                    let ch = int(strByte(sRef0, fOff + bi))
+                    let stepB = if ch < 0x80 { 1 } else if ch < 0xE0 { 2 } else if ch < 0xF0 { 3 } else { 4 }
+                    let stepU = if stepB == 4 { 2 } else { 1 }
+                    if bi + stepB > fLen { ba0 = -1; break }
+                    bi += stepB; cu += stepU
+                    if cu == b { bb0 = bi; break }
+                    if cu > b { ba0 = -1; break }
+                }
+                if bb0 < 0 && ba0 >= 0 && bi == fLen && cu <= b { bb0 = fLen }
+                if ba0 >= 0 && bb0 > ba0 && !(ba0 == 0 && bb0 == fLen) {
+                    let absA = fOff + ba0; let absB = fOff + bb0
+                    if bb0 - ba0 == 4 && (int(strByte(sRef0, absA)) & 0xF8) == 0xF0 {
+                        cp0 = ((int(strByte(sRef0, absA)) & 7) << 18) |
+                              ((int(strByte(sRef0, absA + 1)) & 63) << 12) |
+                              ((int(strByte(sRef0, absA + 2)) & 63) << 6) |
+                              (int(strByte(sRef0, absA + 3)) & 63)
+                    }
+                    subS = sRef0[absA..absB].clone()
+                }
+            }
+            if ba0 >= 0 && bb0 > ba0 {
+                if ba0 == 0 && bb0 == fLen { return v }
+                if cp0 >= 0 {
+                    let rv4 = h.allocHeapStrRec(HeapString{
+                        flags: HSTR_ALIVE | HSTR_UTF8, byteLen: u32(4), hash: u32(0), extCap: u32(0),
+                        text: subS, left: js_val.JS_UNDEF, right: js_val.JS_UNDEF
+                    })
+                    if js_val.isHeapStr(rv4) && js_val.hstrIsHeap(rv4) && !isNull(h.hstrFlat) {
+                        let rid4 = int(js_val.hstrId(rv4))
+                        if rid4 < HSTR_FLAT_HALF {
+                            let rslot4 = rid4 + HSTR_FLAT_HALF
+                            pokeU64(h.hstrFlat, rslot4 * 2, u64(0))
+                            pokeU64(h.hstrFlat, rslot4 * 2 + 1, u64(cp0) | (u64(1) << 32))
+                        }
+                    }
+                    return rv4
+                }
+                return h.newUtf8StrOwned(subS)
+            }
+        }
+    }
     let cuLen = h.strUtf16Len(v)
     let sa = if a < 0 { 0 } else if a > cuLen { cuLen } else { a }
     let sb = if b < 0 { 0 } else if b > cuLen { cuLen } else { b }
@@ -3900,7 +4038,7 @@ pub fn (h: mut &Heap) strUtf16SliceVal(v: js_val.JsVal, a: int, b: int): js_val.
             let mfl = if bId < HSTR_INFO_SLOTS && !isNull(h.hstrFlags) { byte(cPeekByte(h.hstrFlags, bId)) } else { h.heapStrs[bId].flags }
             if (mfl & (HSTR_ALIVE | HSTR_ROPE)) != HSTR_ALIVE || (h.heapStrs[bId].flags & (HSTR_ALIVE | HSTR_ROPE)) != HSTR_ALIVE { h.flattenStr(baseV) }
         }
-        h.layCrumbsOf(baseV)
+        if sa > CRUMB_UNITS || (sb < cuLen && sb - sa > CRUMB_UNITS) { h.layCrumbsOf(baseV) }
     } else if bHeap {
         h.ensureFlatText(bId)
     }
@@ -4266,6 +4404,36 @@ pub fn (h: mut &Heap) strUtf16CodePointAt(v: js_val.JsVal, idx: int): int {
             }
         }
         return cp
+    }
+    // Fast single-pass UTF-8 codePointAt for small flat strings (<= 64B): avoids cacheFlatStr/strDataArena allocation!
+    if true {
+        let sSm: &str = if isHeap { &h.heapStrs[id].text } else { &h.symNames[id] }
+        let nSm = len(sSm)
+        if nSm > 0 && nSm <= 64 {
+            var cu = 0; var i = 0
+            while i < nSm {
+                let b0 = int(strByte(sSm, i))
+                let step = if b0 < 0x80 { 1 } else if b0 < 0xE0 { 2 } else if b0 < 0xF0 { 3 } else { 4 }
+                if i + step > nSm { break }
+                if step < 4 {
+                    if cu == idx {
+                        if step == 1 { return b0 }
+                        if step == 2 { return ((b0 & 0x1F) << 6) | (int(strByte(sSm, i + 1)) & 0x3F) }
+                        return ((b0 & 0x0F) << 12) | ((int(strByte(sSm, i + 1)) & 0x3F) << 6) | (int(strByte(sSm, i + 2)) & 0x3F)
+                    }
+                    cu += 1
+                } else {
+                    if cu == idx || cu + 1 == idx {
+                        let cp = ((b0 & 0x07) << 18) | ((int(strByte(sSm, i + 1)) & 0x3F) << 12) | ((int(strByte(sSm, i + 2)) & 0x3F) << 6) | (int(strByte(sSm, i + 3)) & 0x3F)
+                        if cu == idx { return cp }
+                        return 0xDC00 + ((cp - 0x10000) & 0x3FF)
+                    }
+                    cu += 2
+                }
+                i += step
+            }
+            if i == nSm { return -1 }
+        }
     }
     if js_val.isHeapStr(v) && !isNull(h.hstrFlat) && !isNull(h.strDataArena) && id >= 0 && id < HSTR_FLAT_HALF {
         let slot1 = if isHeap { id + HSTR_FLAT_HALF } else { id }
@@ -4848,6 +5016,7 @@ pub fn (h: mut &Heap) ensureFlatAscii(v: js_val.JsVal): bool {
             return ok
         }
         let fl0 = h.heapStrs[id].flags
+        if (fl0 & HSTR_UTF8) != byte(0) { return false }
         if (fl0 & HSTR_SLICE) != byte(0) && (fl0 & HSTR_ASCII) != byte(0) { return true }
         if (fl0 & (HSTR_UTF8 | HSTR_NON_ASCII)) != byte(0) { return false }
         if (fl0 & (HSTR_ALIVE | HSTR_ROPE)) != HSTR_ALIVE { h.flattenStr(v) }
@@ -5059,7 +5228,7 @@ pub fn (h: mut &Heap) strSliceVal(v: js_val.JsVal, a: int, b: int): js_val.JsVal
         if !js_val.hstrIsHeap(v) {
             let ln = b - a
             let pLen = len(h.symNames[id])
-            if pLen >= 16 && id < HSTR_FLAT_HALF && !isNull(h.hstrFlat) && cPtrAddr(cPeekPtr(h.hstrFlat, id * 2)) == 0 {
+            if pLen >= 7 && id < HSTR_FLAT_HALF && !isNull(h.hstrFlat) && cPtrAddr(cPeekPtr(h.hstrFlat, id * 2)) == 0 {
                 h.cacheFlatStr(v)
             }
             if a == 0 && b == pLen { return v }
@@ -6153,6 +6322,13 @@ pub fn (h: mut &Heap) transitionSchemaAttr(parentId: u32, symId: js_val.SymId, a
     })
     h.setSchemaProto(nextId, protoOff)
     h.setSchemaPropCnt(nextId, newLen)
+    if int(nextId) < SCHEMA_PROTO_SLOTS && !isNull(h.schemaNotNum) {
+        let parSuper = int(parentId) < SCHEMA_PROTO_SLOTS && cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(parentId)) < 0
+        if symId == h.superProtoSym || parSuper {
+            let curNn = cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(nextId))
+            cPokeI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(nextId), curNn | int(js_val.u32BitsToI32(u32(0x80000000))))
+        }
+    }
     h.transitions.put(key, nextId)
     return nextId
 }
@@ -6165,6 +6341,22 @@ pub fn (h: &Heap) findTransition(parentId: u32, symId: js_val.SymId): u32 {
     }
 }
 
+pub fn (h: mut &Heap) protoRootSchemaForProto(protoOff: u32): u32 {
+    if protoOff == h.objectProtoOff { return SCHEMA_PROTO_EMPTY }
+    let key = (u64(js_val.NO_SHAPE - u32(1)) << 32) | u64(protoOff)
+    match h.transitions.find(&key) {
+        Some(sid) {
+            let s = &h.schemas[int(sid)]
+            if s.protoOff == protoOff && (s.flags & (SFLAG_HAS_ACC | SFLAG_INTEGRITY_MASK)) == u16(0) { return sid }
+        }
+        None {}
+    }
+    let sid = h.makeProtoSchema(protoOff)
+    h.schemas[int(sid)].flags |= SFLAG_IS_PROTO
+    h.transitions.put(key, sid)
+    return sid
+}
+
 pub fn (h: mut &Heap) markObjAsProto(protoOff: u32) {
     if protoOff == u32(0) { return }
     let psid = h.cellShape(protoOff)
@@ -6174,9 +6366,54 @@ pub fn (h: mut &Heap) markObjAsProto(protoOff: u32) {
         h.moveToSchema(protoOff, psid, SCHEMA_PROTO_EMPTY, SFLAG_NONE)
     } else if psid == h.defaultFnProtoSid && h.defaultFnProtoUsedSid != u32(0) {
         h.moveToSchema(protoOff, psid, h.defaultFnProtoUsedSid, SFLAG_NONE)
-    } else if psid >= FIRST_USER_SCHEMA && int(psid) < len(h.schemas) {
-        if (h.schemas[int(psid)].flags & SFLAG_IS_PROTO) == u16(0) {
-            h.moveToSchema(protoOff, psid, psid, SFLAG_IS_PROTO)
+    } else if psid >= FIRST_USER_SCHEMA && int(psid) < len(h.schemas) && (h.schemas[int(psid)].flags & SFLAG_IS_PROTO) == u16(0) {
+        let pFl = h.schemas[int(psid)].flags
+        let pCnt = int(h.schemas[int(psid)].propCount)
+        let pProto = h.schemas[int(psid)].protoOff
+        // Never stamp SFLAG_IS_PROTO onto a shared data schema (e.g. Object.create(null) or data objects):
+        // move only this object onto an isolated prototype-only schema. A cached single-schema clone
+        // handles arbitrary prop counts (including large `Foo.prototype = { ... }` method tables)
+        // without degrading to SCHEMA_DICT or creating pCnt intermediate schemas.
+        if pCnt == 0 && (pFl & (SFLAG_HAS_ACC | SFLAG_INTEGRITY_MASK)) == u16(0) {
+            let ns = h.protoRootSchemaForProto(pProto)
+            h.moveToSchema(protoOff, psid, ns, SFLAG_NONE)
+        } else {
+            let key = (u64(js_val.NO_SHAPE - u32(2)) << 32) | u64(psid)
+            var ns = u32(0)
+            match h.transitions.find(&key) {
+                Some(cached) { ns = cached }
+                None {
+                    ns = u32(len(h.schemas))
+                    let oSym = h.schemas[int(psid)].propSym
+                    let oSlot = h.schemas[int(psid)].slotIdx
+                    let oCount = h.schemas[int(psid)].propCount
+                    let ord = h.schemas[int(psid)].propOrder.clone()
+                    let oK0 = h.schemas[int(psid)].k0
+                    let oK1 = h.schemas[int(psid)].k1
+                    let oK2 = h.schemas[int(psid)].k2
+                    let clonedHash = h.schemas[int(psid)].slotHash.clone()
+                    let oAttrs = h.schemas[int(psid)].attrs.clone()
+                    let oExtra = h.schemas[int(psid)].extra
+                    let targetFlags = (pFl & ~(SFLAG_F64_CHECKED | SFLAG_HAS_TRANS_OUT | SFLAG_MEGA_PROTOD)) | SFLAG_IS_PROTO
+                    append(mut &h.schemas, Schema{
+                        id: ns, parentId: js_val.NO_SHAPE, protoOff: pProto,
+                        propSym: oSym, slotIdx: oSlot, propCount: oCount,
+                        flags: targetFlags, k0: oK0, k1: oK1, k2: oK2, onlyTransTarget: u32(0),
+                        slotHash: clonedHash, propOrder: ord, attrs: oAttrs, extra: oExtra
+                    })
+                    h.setSchemaPropCnt(ns, int(oCount))
+                    h.setSchemaProto(ns, pProto)
+                    if int(psid) < SCHEMA_PROTO_SLOTS && int(ns) < SCHEMA_PROTO_SLOTS && !isNull(h.schemaNotNum) {
+                        let parSuper = cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(psid)) < 0
+                        if parSuper {
+                            let curNn = cPeekI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(ns))
+                            cPokeI32(h.schemaNotNum, CAGE_SCHEMA_NOT_NUM_I32_BASE + int(ns), curNn | int(js_val.u32BitsToI32(u32(0x80000000))))
+                        }
+                    }
+                    h.transitions.put(key, ns)
+                }
+            }
+            h.moveToSchema(protoOff, psid, ns, pFl & SFLAG_HAS_ACC)
         }
     }
 }
@@ -6360,9 +6597,7 @@ pub fn (h: mut &Heap) writeObjSlot(objOff: u32, slot: int, val: js_val.JsVal) {
         while newCap <= ovIdx { newCap *= 2 }
         auxOff = h.growObjSlots(objOff, auxOff, curCap, newCap)
     }
-    let ovW = int(auxOff >> 2) + 2 + (ovIdx << 1)
-    cPokeI32(h.cage, ovW, int(wVal & u64(0xFFFFFFFF)))
-    cPokeI32(h.cage, ovW | 1, int(wVal >> 32))
+    cPokeU64(h.cage, int(auxOff >> 3) + 1 + ovIdx, wVal)
     if (wVal >> 48) >= u64(js_val.TAG16_OBJ) { h.cardMarkIfOld(objOff, wVal) }
 }
 
@@ -6650,12 +6885,15 @@ pub fn (h: mut &Heap) setObjProto(objOff: u32, newProtoOff: u32) {
         h.writeU32(CAGE_OBJ_PROTO_DIRTY_OFF, u32(1))
         h.writeU32(CAGE_GEN_PROTO_DIRTY_OFF, u32(1))
         h.writeU32(CAGE_RE_PROTO_DIRTY_OFF, u32(1))
+        h.writeU32(CAGE_BOOL_PROTO_DIRTY_OFF, u32(1))
         h.fireWp(wpKey(WP_KIND_PROTO_DIRTY, u64(0)))
         h.writeU32(CAGE_ARR_PROTO_DIRTY_OFF, u32(1))
         h.fireWp(wpKey(WP_KIND_PROTO_DIRTY, u64(1)))
         h.arrayProtoIsClean = false
     } else if objOff == h.regexpProtoOff {
         h.writeU32(CAGE_RE_PROTO_DIRTY_OFF, u32(1))
+    } else if objOff == h.booleanProtoOff {
+        h.writeU32(CAGE_BOOL_PROTO_DIRTY_OFF, u32(1))
     }
     let sid = h.cellShape(objOff)
     if sid == SCHEMA_DICT {
@@ -6763,6 +7001,7 @@ fn (h: mut &Heap) markBuiltinProtoDirty(objOff: u32, symId: js_val.SymId, isNewP
         h.writeU32(CAGE_OBJ_PROTO_DIRTY_OFF, u32(1))
         h.writeU32(CAGE_GEN_PROTO_DIRTY_OFF, u32(1))
         h.writeU32(CAGE_RE_PROTO_DIRTY_OFF, u32(1))
+        h.writeU32(CAGE_BOOL_PROTO_DIRTY_OFF, u32(1))
         h.fireWp(wpKey(WP_KIND_PROTO_DIRTY, u64(0)))
         if h.isIndexLikeSym(symId) {
             h.writeU32(CAGE_ARR_PROTO_DIRTY_OFF, u32(1)); h.arrayProtoIsClean = false
@@ -6775,6 +7014,8 @@ fn (h: mut &Heap) markBuiltinProtoDirty(objOff: u32, symId: js_val.SymId, isNewP
         h.writeU32(CAGE_GEN_PROTO_DIRTY_OFF, u32(1))
     } else if objOff == h.regexpProtoOff {
         h.writeU32(CAGE_RE_PROTO_DIRTY_OFF, u32(1))
+    } else if objOff == h.booleanProtoOff {
+        h.writeU32(CAGE_BOOL_PROTO_DIRTY_OFF, u32(1))
     } else if objOff == h.funcProtoOff {
         h.writeU32(CAGE_FUNC_PROTO_DIRTY_OFF, u32(1))
         let sn = if int(symId) < len(h.symNames) { &h.symNames[int(symId)] } else { "" }
@@ -6806,15 +7047,19 @@ pub fn (h: mut &Heap) setPropRetSlot(objOff: u32, symId: js_val.SymId, val: js_v
     if sid == SCHEMA_DOM_ELEMENT { return -1 }
     if sid == SCHEMA_DICT {
         if h.dictIsProto(objOff) {
-            let isNewKey = h.dictKeyAddr(objOff, symId) == u32(0)
+            let kAddr = h.dictKeyAddr(objOff, symId)
+            let isNewKey = kAddr == u32(0)
+            let prevVal = if isNewKey { js_val.JS_UNDEF } else { h.readU64(kAddr + u32(8)) }
             h.markBuiltinProtoDirty(objOff, symId, isNewKey)
             if js_val.isAccessor(val) || (isNewKey && (h.newPropAttr & PATTR_READONLY) != byte(0)) {
                 if len(h.fwdSchemaIds) > 0 { h.clearSchemaInitFns() }
                 if h.megaDirty && h.isSymInMega(symId) { h.clearMegaCaches() }
             } else {
                 if len(h.fwdSchemaIds) > 0 && js_val.isObj(val) { h.clearSchemaInitFns() }
-                if h.dictInMega(objOff) && h.megaProtoDirty && h.isSymInMegaProto(symId) { h.clearMegaPropMeth(isNewKey) }
-                else if isNewKey && len(h.enumCachedSids) > 0 { h.clearEnumCache() }
+                if h.dictInMega(objOff) && h.megaProtoDirty && h.isSymInMegaProto(symId) {
+                    if isNewKey { h.clearMegaPropMeth(true) }
+                    else if js_val.isObj(val) || js_val.isObj(prevVal) { h.clearMegaMethOnly() }
+                } else if isNewKey && len(h.enumCachedSids) > 0 { h.clearEnumCache() }
             }
         }
         h.dictSet(objOff, symId, val)
@@ -6831,7 +7076,7 @@ pub fn (h: mut &Heap) setPropRetSlot(objOff: u32, symId: js_val.SymId, val: js_v
         }
         if isProto && (js_val.isObj(val) || js_val.isAccessor(val)) {
             if len(h.fwdSchemaIds) > 0 { h.clearSchemaInitFns() }
-            if (h.schemas[int(sid)].flags & SFLAG_MEGA_PROTOD) != u16(0) && h.megaProtoDirty && h.isSymInMegaProto(symId) { h.clearMegaPropMeth(false) }
+            if !js_val.isAccessor(val) && (h.schemas[int(sid)].flags & SFLAG_MEGA_PROTOD) != u16(0) && h.megaProtoDirty && h.isSymInMegaProto(symId) { h.clearMegaMethOnly() }
         }
         return sl
     }
@@ -6959,12 +7204,9 @@ pub fn (h: mut &Heap) deleteProp(objOff: u32, symId: js_val.SymId): bool {
                     h.markRootSchemaCap7(targetSid)
                     h.markSchemaHasCap3(targetSid)
                 }
-                var kept: []js_val.JsVal = withCapacity(pc)
-                for i in 0..pc {
-                    if i != slot { append(mut &kept, h.readObjSlot(objOff, i)) }
-                }
                 h.setCellShape(objOff, targetSid)
-                for i in 0..len(kept) { h.writeObjSlot(objOff, i, kept[i]) }
+                for i in 0..slot { h.writeObjSlot(objOff, i, h.readObjSlot(objOff, i)) }
+                for i in slot..(pc - 1) { h.writeObjSlot(objOff, i, h.readObjSlot(objOff, i + 1)) }
                 let lastIdx = pc - 1
                 if lastIdx < icap {
                     h.writeInlineProp(objOff, lastIdx, js_val.JS_UNDEF)
@@ -7015,6 +7257,42 @@ pub fn (h: mut &Heap) newArray(initCap: int, stackBase: ptr, activeRbx: ptr): u3
     return off
 }
 
+// Allocate a dense SCHEMA_ARRAY initialized directly from src[srcIdx..srcIdx+cnt] without redundant JS_HOLE fill!
+// Note: caller must re-fetch srcOff if GC occurs (pins src in tempPins[2] across allocations).
+pub fn (h: mut &Heap) newArraySlice(srcVal: js_val.JsVal, srcIdx: int, cnt: int): u32 {
+    h.tempPins[2] = srcVal
+    let off = h.allocCell(SCHEMA_ARRAY, false, nullPtr(), nullPtr())
+    h.writeInlineProp(off, 0, js_val.valInt(i32(cnt)))
+    h.writeInlineProp(off, 1, js_val.valInt(i32(0)))
+    h.writeInlineProp(off, 2, js_val.valInt(i32(0)))
+    if cnt <= 0 { h.tempPins[2] = js_val.JS_UNDEF; return off }
+    let buf = h.allocVarSliceRaw(off, cnt)
+    h.setCellAuxOff(off, buf)
+    let srcOff = js_val.asObjOff(h.tempPins[2])
+    h.tempPins[2] = js_val.JS_UNDEF
+    let srcBuf = h.cellAuxOff(srcOff)
+    let srcCap = if srcBuf != u32(0) { int(h.readU32(srcBuf + u32(4))) } else { 0 }
+    var avail = 0
+    if srcIdx < srcCap {
+        let rem = srcCap - srcIdx
+        avail = if rem < cnt { rem } else { cnt }
+    }
+    if avail > 0 {
+        let _cp = cMemcpyAddr(h.cageAddr + int(buf) + 8, h.cageAddr + int(srcBuf) + 8 + srcIdx * 8, avail * 8)
+    }
+    if avail < cnt {
+        h.fillHoles(buf + u32(8 + avail * 8), cnt - avail)
+    }
+    let srcFl = js_val.asInt(h.readInlineProp(srcOff, 1))
+    var nextFl = (srcFl & (i32(1) | ARR_FLAG_MAY_HOLE)) | (if avail < cnt { ARR_FLAG_MAY_HOLE } else { i32(0) })
+    if (nextFl & i32(1)) != i32(0) && off >= IMMIX_BASE {
+        let cOff = CARD_BASE + (off >> CARD_SHIFT)
+        h.writeU8(cOff, h.readU8(cOff) | byte(3))
+    }
+    if nextFl != i32(0) { h.writeInlineProp(off, 1, js_val.valInt(nextFl)) }
+    return off
+}
+
 // Fast bulk generator/async register frame snapshot & restore (avoids per-slot arraySet/cardMarkIfOld).
 pub fn (h: mut &Heap) newGenRegsArr(stackBase: ptr, srcSlot: int, nRegs: int): u32 {
     let off = h.allocCell(SCHEMA_ARRAY, false, nullPtr(), nullPtr())
@@ -7043,16 +7321,10 @@ pub fn (h: mut &Heap) copyGenRegsToArr(arrOff: u32, stackBase: ptr, srcSlot: int
         for i in 0..nRegs { h.arraySet(arrOff, i, peekU64(stackBase, srcSlot + i)) }
         return
     }
-    let cage = h.cage
-    let dstW = int(buf >> 3) + 1
-    for i in 0..nRegs {
-        pokeU64(cage, dstW + i, peekU64(stackBase, srcSlot + i))
-    }
+    let _c = cMemcpyAddr(h.cageAddr + int(buf) + 8, cPtrAddr(stackBase) + srcSlot * 8, nRegs * 8)
     h.writeInlineProp(arrOff, 0, js_val.valInt(i32(nRegs)))
     h.writeInlineProp(arrOff, 1, js_val.valInt(i32(1)))
-    if arrOff >= OLD_CELL_BASE || h.gcPhase == GC_MARK {
-        for i in 0..nRegs { h.cardMarkIfOld(arrOff, peekU64(stackBase, srcSlot + i)) }
-    }
+    if arrOff >= OLD_CELL_BASE || h.gcPhase == GC_MARK { h.cardMark(arrOff) }
 }
 
 pub fn (h: &Heap) copyArrToGenRegs(arrOff: u32, stackBase: ptr, dstSlot: int, nRegs: int) {
@@ -7062,11 +7334,7 @@ pub fn (h: &Heap) copyArrToGenRegs(arrOff: u32, stackBase: ptr, dstSlot: int, nR
         for i in 0..nRegs { pokeU64(stackBase, dstSlot + i, h.arrayGet(arrOff, i)) }
         return
     }
-    let cage = h.cage
-    let srcW = int(buf >> 3) + 1
-    for i in 0..nRegs {
-        pokeU64(stackBase, dstSlot + i, peekU64(cage, srcW + i))
-    }
+    let _c = cMemcpyAddr(cPtrAddr(stackBase) + dstSlot * 8, h.cageAddr + int(buf) + 8, nRegs * 8)
 }
 
 // GC-free fast path for `arr.splice(start, deleteCount[, i0, i1, i2])` (dense SCHEMA_ARRAY, 0..3 inserted items).
@@ -7074,14 +7342,10 @@ pub fn (h: &Heap) copyArrToGenRegs(arrOff: u32, stackBase: ptr, dstSlot: int, nR
 fn (h: mut &Heap) fillHoles(baseOff: u32, count: int) {
     if count <= 0 { return }
     let cage = h.cage
-    let w0 = int(baseOff >> 2)
-    if count == 1 { cPokeI32(cage, w0, 5); cPokeI32(cage, w0 | 1, 0x7FFB0000); return }
+    let q0 = int(baseOff >> 3)
+    if count == 1 { cPokeU64(cage, q0, js_val.JS_HOLE); return }
     var done = if count < 4 { count } else { 4 }
-    for i in 0..done {
-        let w = w0 + (i << 1)
-        cPokeI32(cage, w, 5)
-        cPokeI32(cage, w | 1, 0x7FFB0000)
-    }
+    for i in 0..done { cPokeU64(cage, q0 + i, js_val.JS_HOLE) }
     if done < count {
         let baseAddr = h.cageAddr + int(baseOff)
         while done < count {
@@ -7273,8 +7537,7 @@ pub fn (h: &Heap) arrayHas(arrOff: u32, idx: int): bool {
     if buf == u32(0) { return false }
     let cap = cPeekI32(cage, int(buf >> 2) + 1)
     if idx >= cap { return false }
-    let w = int(buf >> 2) + 2 + (idx << 1)
-    return cPeekI32(cage, w) != 5 || cPeekI32(cage, w | 1) != 0x7FFB0000
+    return cPeekU64(cage, int(buf >> 3) + 1 + idx) != js_val.JS_HOLE
 }
 
 pub fn (h: &Heap) arrayGetRaw(arrOff: u32, idx: int): js_val.JsVal {
@@ -7286,7 +7549,7 @@ pub fn (h: &Heap) arrayGetRaw(arrOff: u32, idx: int): js_val.JsVal {
     if buf == u32(0) { return js_val.JS_HOLE }
     let cap = cPeekI32(cage, int(buf >> 2) + 1)
     if idx >= cap { return js_val.JS_HOLE }
-    return js_val.intBitsToU64(cPtrAddr(cPeekPtr(cage, int(buf >> 3) + 1 + idx)))
+    return cPeekU64(cage, int(buf >> 3) + 1 + idx)
 }
 
 pub fn (h: &Heap) arrayGet(arrOff: u32, idx: int): js_val.JsVal {
@@ -7298,9 +7561,7 @@ pub fn (h: &Heap) arrayGet(arrOff: u32, idx: int): js_val.JsVal {
 fn (h: mut &Heap) writeArrayElem(arrOff: u32, buf: u32, idx: int, curLen: int, val: js_val.JsVal) {
     let cage = h.cage
     let arrW = int(arrOff >> 2)
-    let elW = int(buf >> 2) + 2 + (idx << 1)
-    cPokeI32(cage, elW, int(val & u64(0xFFFFFFFF)))
-    cPokeI32(cage, elW | 1, int(val >> 32))
+    cPokeU64(cage, int(buf >> 3) + 1 + idx, val)
     let oldFl = i32(cPeekI32(cage, arrW + 4))
     let keepInt = oldFl & ARR_FLAG_INTEGRITY_MASK
     var newFl = oldFl
@@ -7476,11 +7737,8 @@ pub fn (h: mut &Heap) arrayFillHoles(arrOff: u32, fromIdx: int, toIdx: int) {
     if buf == u32(0) { return }
     let cap = int(h.readU32(buf + u32(4)))
     let lim = if toIdx < cap { toIdx } else { cap }
-    var i = if fromIdx < 0 { 0 } else { fromIdx }
-    while i < lim {
-        h.writeU64(buf + u32(8 + i * 8), js_val.JS_HOLE)
-        i += 1
-    }
+    let i = if fromIdx < 0 { 0 } else { fromIdx }
+    if i < lim { h.fillHoles(buf + u32(8 + i * 8), lim - i) }
 }
 
 pub fn (h: mut &Heap) newNativeFn(nativeId: u32): u32 {

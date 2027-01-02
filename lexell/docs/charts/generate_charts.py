@@ -1287,7 +1287,7 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         parts.append(text_el(tx, grid_bot + 14, label, size=9.5, fill=t["sub"], anchor="middle"))
 
     loc_rows = [
-        ("LexJS (24 files)", 112_700, 118_142, t["lex"], True, "113K / 118K*"),
+        ("LexJS (24 files)", 114_590, 120_032, t["lex"], True, "115K / 120K*"),
         ("QuickJS", 82_256, 133_771, t["peer2"], False, "82.3K / 134K*"),
         ("SpiderMonkey 140", 1_213_011, 1_340_877, t["peer4"], False, "1.21M / 1.34M†"),
         ("V8 (Node.js 26)", 1_334_748, 1_936_216, t["peer3"], False, "1.33M / 1.94M‡"),
@@ -1304,7 +1304,7 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         label_x = left + (max(ew if ext_val > val else 0.0, bw)) + 6
         parts.append(text_el(label_x, ry + 13, vtxt, size=9.6, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
         ry += 27
-    parts.append(text_el(px + 14, py + ph - 40, "*Core / incl. intl (LexJS: 112.7K core + 5.4K intl; QuickJS: 82.3K + 51.5K).", size=9.4, fill=t["sub"]))
+    parts.append(text_el(px + 14, py + ph - 40, "*Core / incl. intl (LexJS: 114.6K core + 5.4K intl; QuickJS: 82.3K + 51.5K).", size=9.4, fill=t["sub"]))
     parts.append(text_el(px + 14, py + ph - 26, "†SpiderMonkey 140: C++/C/Rust excl. wasm / incl. wasm (no tests).", size=9.4, fill=t["sub"]))
     parts.append(text_el(px + 14, py + ph - 12, "‡V8 (Node 26): x64 JS-only / all targets + Wasm.", size=9.4, fill=t["sub"]))
 
@@ -1324,7 +1324,7 @@ def make_lexjs_size_chart(theme_name: str) -> str:
 
     bin_rows = [
         ("QuickJS (stripped)", 2.9, 0.0, t["peer2"], False, "2.9 MB"),
-        ("LexJS (stripped)", 4.8, 0.0, t["lex"], True, "4.8 MB"),
+        ("LexJS (stripped)", 4.9, 0.0, t["lex"], True, "4.9 MB"),
         ("SpiderMonkey 140", 35.0, 71.0, t["peer4"], False, "35 MB (71 MB*)"),
         ("Node.js (V8 26)", 146.0, 0.0, t["peer3"], False, "146 MB"),
     ]
@@ -1341,7 +1341,7 @@ def make_lexjs_size_chart(theme_name: str) -> str:
         parts.append(text_el(label_x, ry + 13, vtxt, size=9.8, fill=t["val"] if bold else t["val_muted"], weight="700" if bold else "500"))
         ry += 27
     parts.append(text_el(bx + 14, by + bh_p - 26, "*SpiderMonkey 140: 35 MB js140 + 36 MB libmozjs-140.so.", size=9.4, fill=t["sub"]))
-    parts.append(text_el(bx + 14, by + bh_p - 12, "LexJS ships as a single self-contained executable (4.8 MB stripped).", size=9.4, fill=t["sub"]))
+    parts.append(text_el(bx + 14, by + bh_p - 12, "LexJS ships as a single self-contained executable (4.9 MB stripped).", size=9.4, fill=t["sub"]))
 
     # Bottom panel: Clean Release Build Time (log scale, seconds)
     tx_p, ty_p, tw_p, th_p = 22, 322, 796, 170
@@ -1453,12 +1453,12 @@ def make_lexjs_bench_chart(theme_name: str) -> str:
         426, 266, 392, 168,
         "JetStream 2.2 Geomean (higher ↑)",
         [
-            ("LexJS", 77.83, t["lex"], True, "77.83"),
+            ("LexJS", 100.07, t["lex"], True, "100.07"),
             ("SpiderMonkey", 137.00, t["peer4"], False, "137.00"),
             ("V8 JIT", 211.70, t["peer3"], False, "211.70"),
         ],
         235.0,
-        "23/27 shared w/ V8 · 27/27 pass (85.75 vs SM 146.91)"
+        "23/27 shared w/ V8 · 27/27 pass (106.43 vs SM 146.91)"
     )
 
     return svg_wrap(w, h, "\n".join(parts), t)

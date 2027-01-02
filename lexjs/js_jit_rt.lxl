@@ -17,11 +17,16 @@ extern "c" fn cBridgeAddrRt(f: extern fn(int, int, int, int, int, int): int): in
 extern "c" fn cDlopenRt(name: &str, flags: i32): ptr as "dlopen"
 extern "c" fn cDlsymRt(handle: ptr, sym: &str): int as "dlsym"
 extern "c" fn cFmodRt(x: float, y: float): float as "fmod"
+extern "c" fn cPeekByteRt(p: ptr, i: int): int as "lxllib_peek"
 
 pub const JIT_ARENA_SIZE: int         = 256 * 1024 * 1024
 pub const EMPTY_TRANS_SLOTS: int      = 1024
 pub const FN_TABLE_SLOTS: int         = 65536
 pub const FN_TABLE_BYTES: int         = FN_TABLE_SLOTS * 16
+pub const JIT_META_ITER_SYMS2: int    = FN_TABLE_SLOTS * 2 - 61
+pub const JIT_META_ITER_SYMS1: int    = FN_TABLE_SLOTS * 2 - 60
+pub const JIT_META_ITER_NEXT_FN: int  = FN_TABLE_SLOTS * 2 - 59
+pub const JIT_META_CALL_SYMS: int     = FN_TABLE_SLOTS * 2 - 58
 pub const JIT_META_PROXY_SYMS: int    = FN_TABLE_SLOTS * 2 - 57
 pub const JIT_META_PROXY_TRAP_FN: int = FN_TABLE_SLOTS * 2 - 56
 pub const JIT_META_DICT_ACC_FN: int   = FN_TABLE_SLOTS * 2 - 55
@@ -226,9 +231,149 @@ fn jitStrSubLongSlot(slot: mut &[]js_vm.Vm, strBits: int, startIn: int, endIn: i
         if sa > sb { let t = sa; sa = sb; sb = t }
         return js_val.u64BitsToInt(vm.h.strUtf16SliceVal(sv, sa, sb))
     }
+    if mode == 4 {
+        // GC-free C-ABI fast path for `arr.join(sep)` on small string arrays (<= 64 elems, <= 256B output)!
+        if !js_val.isObj(sv) { return hole }
+        let ao = js_val.asObjOff(sv)
+        if vm.h.cellShape(ao) != js_cage.SCHEMA_ARRAY { return hole }
+        if vm.h.readU32(js_cage.CAGE_SB_ID_OFF) != u32(0xFFFFFFFF) { return hole }
+        if vm.h.jitRopeBatch > 0 { vm.h.flushJitRopes(true) }
+        let n = vm.h.arrayLen(ao)
+        if n == 0 { return js_val.u64BitsToInt(js_val.JS_EMPTY_STR) }
+        if n > 64 { return hole }
+        let aux = vm.h.cellAuxOff(ao)
+        let cap = if aux != u32(0) { int(vm.h.readU32(aux + u32(4))) } else { 0 }
+        if n > cap { return hole }
+        let sepV = js_val.intBitsToU64(startIn)
+        var sepLen = 0; var sep0 = byte(0)
+        if sepV == js_val.JS_UNDEF { sepLen = 1; sep0 = byte(',') }
+        else if sepV == js_val.JS_EMPTY_STR { sepLen = 0 }
+        else if js_val.isInlineStr(sepV) && js_val.inlineStrLen(sepV) <= 1 {
+            sepLen = js_val.inlineStrLen(sepV)
+            if sepLen == 1 { sep0 = byte(sepV & u64(0xFF)) }
+        } else { return hole }
+        let cage = vm.h.cage
+        let dataQBase = int(aux >> 3) + 1
+        if n == 1 {
+            let e0 = js_cage.peekU64(cage, dataQBase)
+            if js_val.isInlineStr(e0) || js_val.isHeapStr(e0) { return js_val.u64BitsToInt(e0) }
+            if e0 == js_val.JS_HOLE || e0 == js_val.JS_UNDEF || e0 == js_val.JS_NULL { return js_val.u64BitsToInt(js_val.JS_EMPTY_STR) }
+            return hole
+        }
+        var buf: [256]byte = [byte(0); 256]
+        var pos = 0; var anyUtf8 = false; var cuLen = 0
+        for i in 0..n {
+            if i > 0 && sepLen == 1 {
+                if pos >= 256 { return hole }
+                buf[pos] = sep0; pos += 1; cuLen += 1
+            }
+            let e = js_cage.peekU64(cage, dataQBase + i)
+            if e == js_val.JS_HOLE { return hole }
+            if e == js_val.JS_UNDEF || e == js_val.JS_NULL { continue }
+            if js_val.isInlineStr(e) {
+                let ln = js_val.inlineStrLen(e)
+                if pos + ln > 256 { return hole }
+                for k in 0..ln { buf[pos + k] = js_val.inlineStrByte(e, k) }
+                pos += ln; cuLen += ln
+            } else if js_val.isHeapStr(e) {
+                let isH = js_val.hstrIsHeap(e)
+                let id = int(js_val.hstrId(e))
+                if !isH {
+                    if id >= len(vm.h.symNames) { return hole }
+                    let sRef: &str = &vm.h.symNames[id]
+                    let sl = len(sRef)
+                    if pos + sl > 256 { return hole }
+                    let sb = strBytes(sRef)
+                    for k in 0..sl { buf[pos + k] = sb[k] }
+                    pos += sl
+                    if vm.h.symAscii[id] == byte(3) { anyUtf8 = true; cuLen = -1 } else if cuLen >= 0 { cuLen += sl }
+                } else {
+                    if id >= len(vm.h.heapStrs) { return hole }
+                    let fl = vm.h.heapStrs[id].flags
+                    if (fl & (js_cage.HSTR_ALIVE | js_cage.HSTR_ROPE | js_cage.HSTR_SLICE)) != js_cage.HSTR_ALIVE { return hole }
+                    let sRef: &str = &vm.h.heapStrs[id].text
+                    let sl = len(sRef)
+                    if sl != int(vm.h.heapStrs[id].byteLen) || pos + sl > 256 { return hole }
+                    let sb = strBytes(sRef)
+                    for k in 0..sl { buf[pos + k] = sb[k] }
+                    pos += sl
+                    if (fl & js_cage.HSTR_UTF8) != byte(0) {
+                        anyUtf8 = true
+                        if cuLen >= 0 {
+                            if sl == 4 && (int(sb[0]) & 0xF8) == 0xF0 { cuLen += 2 }
+                            else { cuLen = -1 }
+                        }
+                    } else if cuLen >= 0 { cuLen += sl }
+                }
+            } else { return hole }
+        }
+        if pos == 0 { return js_val.u64BitsToInt(js_val.JS_EMPTY_STR) }
+        if !anyUtf8 {
+            if pos <= 6 {
+                var pay = u64(0)
+                for k in 0..pos { pay |= u64(buf[k]) << (k * 8) }
+                return js_val.u64BitsToInt(((u64(js_val.TAG16_ISTR_BASE) + u64(pos)) << 48) | pay)
+            }
+            return js_val.u64BitsToInt(vm.h.newAsciiStrFromBytes(&buf[0..pos], 0, pos))
+        }
+        let rv = vm.h.newUtf8StrOwned(strFromBytes(&buf[0..pos]))
+        if cuLen >= 0 && js_val.isHeapStr(rv) && js_val.hstrIsHeap(rv) && !isNull(vm.h.hstrFlat) {
+            let rid = int(js_val.hstrId(rv))
+            if rid < js_cage.HSTR_FLAT_HALF {
+                let rslot = rid + js_cage.HSTR_FLAT_HALF
+                js_cage.pokeU64(vm.h.hstrFlat, rslot * 2, u64(0))
+                js_cage.pokeU64(vm.h.hstrFlat, rslot * 2 + 1, (u64(1) << 62) | u64(cuLen))
+            }
+        }
+        return js_val.u64BitsToInt(rv)
+    }
     let aV = js_val.intBitsToU64(startIn); let bV = js_val.intBitsToU64(endIn)
     if !js_val.isInt(aV) && aV != js_val.JS_UNDEF { return hole }
     if mode == 1 && !js_val.isInt(bV) && bV != js_val.JS_UNDEF { return hole }
+    if js_val.isInlineStr(sv) {
+        let n = js_val.inlineStrLen(sv)
+        var a = if aV == js_val.JS_UNDEF { 0 } else { int(js_val.asInt(aV)) }
+        var b = if mode == 2 || bV == js_val.JS_UNDEF { n } else { int(js_val.asInt(bV)) }
+        if a < 0 { a = n + a; if a < 0 { a = 0 } }
+        if b < 0 { b = n + b; if b < 0 { b = 0 } }
+        if a > n { a = n }; if b > n { b = n }
+        if b <= a { return js_val.u64BitsToInt(js_val.JS_EMPTY_STR) }
+        if a == 0 && b == n { return strBits }
+        let ln = b - a
+        let mask = (u64(1) << (ln * 8)) - u64(1)
+        let pay = (sv >> (a * 8)) & mask
+        return js_val.u64BitsToInt(((u64(js_val.TAG16_ISTR_BASE) + u64(ln)) << 48) | pay)
+    }
+    // Fast flat ASCII path via hstrFlat (avoids strUtf16Len + isUtf8Str + strUtf16SliceVal on ASCII strings!)
+    if js_val.isHeapStr(sv) && !isNull(vm.h.hstrFlat) {
+        let id = int(js_val.hstrId(sv))
+        if id < js_cage.HSTR_FLAT_HALF {
+            let fslot = if js_val.hstrIsHeap(sv) { id + js_cage.HSTR_FLAT_HALF } else { id }
+            var fPtr = js_cage.peekU64(vm.h.hstrFlat, fslot * 2)
+            if fPtr == u64(0) && !vm.h.isUtf8Str(sv) {
+                vm.h.cacheFlatStr(sv)
+                fPtr = js_cage.peekU64(vm.h.hstrFlat, fslot * 2)
+            }
+            if fPtr != u64(0) {
+                let n = int(js_cage.peekU64(vm.h.hstrFlat, fslot * 2 + 1))
+                var a = if aV == js_val.JS_UNDEF { 0 } else { int(js_val.asInt(aV)) }
+                var b = if mode == 2 || bV == js_val.JS_UNDEF { n } else { int(js_val.asInt(bV)) }
+                if a < 0 { a = n + a; if a < 0 { a = 0 } }
+                if b < 0 { b = n + b; if b < 0 { b = 0 } }
+                if a > n { a = n }; if b > n { b = n }
+                if b <= a { return js_val.u64BitsToInt(js_val.JS_EMPTY_STR) }
+                if a == 0 && b == n { return strBits }
+                let ln = b - a
+                if ln <= 6 && !isNull(vm.h.strDataArena) {
+                    let base = (js_val.u64BitsToInt(fPtr) - vm.h.strDataAddr) + a
+                    var pay = u64(0)
+                    for k in 0..ln { pay |= u64(cPeekByteRt(vm.h.strDataArena, base + k)) << (k * 8) }
+                    return js_val.u64BitsToInt(((u64(js_val.TAG16_ISTR_BASE) + u64(ln)) << 48) | pay)
+                }
+                return js_val.u64BitsToInt(vm.h.strSliceVal(sv, a, b))
+            }
+        }
+    }
     let n = vm.h.strUtf16Len(sv)
     var a = if aV == js_val.JS_UNDEF { 0 } else { int(js_val.asInt(aV)) }
     var b = if mode == 2 || bV == js_val.JS_UNDEF { n } else { int(js_val.asInt(bV)) }
