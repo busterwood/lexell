@@ -587,6 +587,10 @@ pub type Heap = record {
     pub crumbBytes: u32
     pub crumbUnits: int           // its length in UTF-16 units
     pub crumbs: []int             // for every CRUMB_UNITS UTF-16 units, (unit << 32) | byte offset
+    pub crumb2Val: u64            // 2nd LRU crumb slot (avoids thrashing when alternating 2 large UTF-8 strings)
+    pub crumb2Bytes: u32
+    pub crumb2Units: int
+    pub crumbs2: []int
     pub lastUtf8Val: u64
     pub lastUtf8ByteLen: u32
     pub lastUtf8CuLen: int
@@ -976,7 +980,7 @@ pub fn newHeap(): Heap {
         symHashes: withCapacity(128),
         symIntern: newSecureMap(),
         heapStrs: withCapacity(4096),
-        crumbVal: u64(0), crumbBytes: u32(0), crumbUnits: 0, crumbs: [], lastUtf8Val: u64(0),
+        crumbVal: u64(0), crumbBytes: u32(0), crumbUnits: 0, crumbs: [], crumb2Val: u64(0), crumb2Bytes: u32(0), crumb2Units: 0, crumbs2: [], lastUtf8Val: u64(0),
         lastUtf8ByteLen: u32(0),
         lastUtf8CuLen: -1,
         lastUtf8Cu: 0,
@@ -1354,15 +1358,16 @@ fn (h: mut &Heap) putMegaPropRaw(shapeId: u32, symId: u32, meta: u64, proto: boo
 
 pub fn (h: mut &Heap) putMegaPropOwn(shapeId: u32, symId: u32, slotIdx: int) {
     if isNull(h.megaProp) || shapeId == u32(0) || shapeId == SCHEMA_DICT || slotIdx < 0 || slotIdx >= 65000 { return }
+    var loadOnly = false
     if int(shapeId) < len(h.schemas) {
-        // Stores use these entries too.
-        if (h.schemas[int(shapeId)].flags & (SFLAG_FROZEN | SFLAG_IS_PROTO)) != u16(0) { return }
-        if (h.schemas[int(shapeId)].extra & SEXTRA_READONLY) != byte(0) && (h.schemaAttr(shapeId, slotIdx) & PATTR_READONLY) != byte(0) { return }
+        // Stores reject upper32 >= 2 (`loadOnly`), so proto/frozen/readonly schemas still accelerate loads & megaMeth!
+        if (h.schemas[int(shapeId)].flags & (SFLAG_FROZEN | SFLAG_IS_PROTO)) != u16(0) { loadOnly = true }
+        else if (h.schemas[int(shapeId)].extra & SEXTRA_READONLY) != byte(0) && (h.schemaAttr(shapeId, slotIdx) & PATTR_READONLY) != byte(0) { loadOnly = true }
     }
     let fl = if int(shapeId) < len(h.schemas) { h.schemas[int(shapeId)].flags } else { SFLAG_HAS_ACC | SFLAG_HAS_CAP3 }
-    // upper32==0 marks inline no-accessor own slots (0..6): slots 0..2 need zero cap check; slots 3..6 check AUX_FLAG_CAP7 inline!
-    let fastInl = slotIdx < 7 && (fl & SFLAG_HAS_ACC) == u16(0)
-    h.putMegaPropRaw(shapeId, symId, u64(slotIdx) | (if fastInl { u64(0) } else { u64(1) << 32 }), false)
+    // upper32==0: writable inline no-acc (0..6); upper32==1: writable overflow/acc; upper32==2: load-only (proto/frozen/readonly)!
+    let hi: u64 = if loadOnly { u64(2) << 32 } else if slotIdx < 7 && (fl & SFLAG_HAS_ACC) == u16(0) { u64(0) } else { u64(1) << 32 }
+    h.putMegaPropRaw(shapeId, symId, u64(slotIdx) | hi, false)
 }
 
 pub fn (h: mut &Heap) markProtoChainInMega(shapeId: u32, stopAt: u32) {
@@ -2761,7 +2766,7 @@ pub fn (h: mut &Heap) flushJitRopes(refill: bool) {
                 }
             }
         }
-        h.lastUtf8Val = u64(0); h.crumbVal = u64(0)
+        h.lastUtf8Val = u64(0); h.crumbVal = u64(0); h.crumb2Val = u64(0)
         cPokeI32(h.jitRopePool, 3, cnt)
     }
     if !refill {
@@ -3611,6 +3616,7 @@ pub fn (h: mut &Heap) strUtf16Len(v: js_val.JsVal): int {
     }
     let bl = u32(h.strByteLen(v))
     if h.crumbVal == v && h.crumbBytes == bl { return h.crumbUnits }
+    if h.crumb2Val == v && h.crumb2Bytes == bl { return h.crumb2Units }
     if h.lastUtf8Val == v && h.lastUtf8ByteLen == bl && h.lastUtf8CuLen >= 0 {
         return h.lastUtf8CuLen
     }
@@ -3696,19 +3702,20 @@ fn utf16UnitsBetween(s: &str, from: int, bytePos: int): int {
     return cu
 }
 
-const CRUMB_UNITS: int = 1024
+const CRUMB_UNITS: int = 256
 const CRUMB_MIN_BYTES: int = 4096
 
 // The string `v` changed or is gone: what is remembered of its UTF-16 positions no longer holds.
 fn (h: mut &Heap) forgetUtf8(v: js_val.JsVal) {
     if h.lastUtf8Val == v { h.lastUtf8Val = u64(0) }
     if h.crumbVal == v { h.crumbVal = u64(0) }
+    if h.crumb2Val == v { h.crumb2Val = u64(0) }
 }
 
 // Records where every CRUMB_UNITS units of `v`, whose text is `s`, start, so that finding a position
 // walks at most that far. Short strings are walked from their start.
 fn (h: mut &Heap) layCrumbs(v: js_val.JsVal, s: &str) {
-    if len(s) < CRUMB_MIN_BYTES || (h.crumbVal == v && int(h.crumbBytes) == len(s)) { return }
+    if len(s) < CRUMB_MIN_BYTES || (h.crumbVal == v && int(h.crumbBytes) == len(s)) || (h.crumb2Val == v && int(h.crumb2Bytes) == len(s)) { return }
     var out: []int = [0]
     var cu = 0
     var i = 0
@@ -3720,21 +3727,26 @@ fn (h: mut &Heap) layCrumbs(v: js_val.JsVal, s: &str) {
         if i < len(s) { append(mut &out, (cu << 32) | i) }
     }
     let end = out[len(out) - 1]
+    h.crumb2Val = h.crumbVal; h.crumb2Bytes = h.crumbBytes; h.crumb2Units = h.crumbUnits; h.crumbs2 = h.crumbs.clone()
     h.crumbUnits = (end >> 32) + utf16UnitsBetween(s, end & 0xFFFFFFFF, len(s))
     h.crumbs = out; h.crumbVal = v; h.crumbBytes = u32(len(s))
 }
 
 // The last crumb at or before `target`, a unit or (byBytes) a byte offset; 0 when `v` has none.
 fn (h: &Heap) crumbBefore(v: js_val.JsVal, s: &str, target: int, byBytes: bool): int {
-    if len(s) < CRUMB_MIN_BYTES || h.crumbVal != v || int(h.crumbBytes) != len(s) { return 0 }
+    if len(s) < CRUMB_MIN_BYTES { return 0 }
+    let hit1 = h.crumbVal == v && int(h.crumbBytes) == len(s)
+    let hit2 = !hit1 && h.crumb2Val == v && int(h.crumb2Bytes) == len(s)
+    if !hit1 && !hit2 { return 0 }
+    let arr: &[]int = if hit1 { &h.crumbs } else { &h.crumbs2 }
     var lo = 0
-    var hi = len(h.crumbs) - 1
+    var hi = len(arr) - 1
     while lo < hi {
         let mid = (lo + hi + 1) >> 1
-        let at = if byBytes { h.crumbs[mid] & 0xFFFFFFFF } else { h.crumbs[mid] >> 32 }
+        let at = if byBytes { arr[mid] & 0xFFFFFFFF } else { arr[mid] >> 32 }
         if at <= target { lo = mid } else { hi = mid - 1 }
     }
-    return h.crumbs[lo]
+    return arr[lo]
 }
 
 fn (h: &Heap) seekUnit(v: js_val.JsVal, s: &str, unit: int): int {
@@ -3772,7 +3784,7 @@ fn (h: mut &Heap) layCrumbsOf(v: js_val.JsVal) {
     let id = int(js_val.hstrId(v))
     let isHeap = js_val.hstrIsHeap(v)
     let n = if isHeap { len(h.heapStrs[id].text) } else { len(h.symNames[id]) }
-    if n < CRUMB_MIN_BYTES || (h.crumbVal == v && int(h.crumbBytes) == n) { return }
+    if n < CRUMB_MIN_BYTES || (h.crumbVal == v && int(h.crumbBytes) == n) || (h.crumb2Val == v && int(h.crumb2Bytes) == n) { return }
     var out: []int = [0]
     var cu = 0
     var i = 0
@@ -3788,6 +3800,7 @@ fn (h: mut &Heap) layCrumbsOf(v: js_val.JsVal) {
         let end = out[len(out) - 1]
         endUnits = (end >> 32) + utf16UnitsBetween(s, end & 0xFFFFFFFF, n)
     }
+    h.crumb2Val = h.crumbVal; h.crumb2Bytes = h.crumbBytes; h.crumb2Units = h.crumbUnits; h.crumbs2 = h.crumbs.clone()
     h.crumbUnits = endUnits
     h.crumbs = out; h.crumbVal = v; h.crumbBytes = u32(n)
 }
@@ -3802,6 +3815,28 @@ pub fn (h: mut &Heap) utf16Find(v: js_val.JsVal, needle: &str, pos: int): int {
     let at = strings.indexOf(s, needle, h.seekUnit(v, s, pos))
     if at < 0 { return -1 }
     let c = h.crumbBefore(v, s, at, true)
+    return (c >> 32) + utf16UnitsBetween(s, c & 0xFFFFFFFF, at)
+}
+
+pub fn (h: mut &Heap) utf16FindVal(sv: js_val.JsVal, nv: js_val.JsVal, pos: int): int {
+    if !h.isUtf8Str(sv) { return -1 }
+    if js_val.isHeapStr(sv) && js_val.hstrIsHeap(sv) { h.flattenStr(sv); h.ensureFlatText(int(js_val.hstrId(sv))) }
+    if js_val.isHeapStr(nv) && js_val.hstrIsHeap(nv) { h.flattenStr(nv); h.ensureFlatText(int(js_val.hstrId(nv))) }
+    h.layCrumbsOf(sv)
+    let sid = int(js_val.hstrId(sv))
+    let s: &str = if js_val.hstrIsHeap(sv) { &h.heapStrs[sid].text } else { &h.symNames[sid] }
+    let startByte = h.seekUnit(sv, s, pos)
+    var at = -1
+    if js_val.isHeapStr(nv) {
+        let nid = int(js_val.hstrId(nv))
+        let nRef: &str = if js_val.hstrIsHeap(nv) { &h.heapStrs[nid].text } else { &h.symNames[nid] }
+        at = strings.indexOf(s, nRef, startByte)
+    } else {
+        let nOwned = js_val.inlineStrToStr(nv)
+        at = strings.indexOf(s, &nOwned, startByte)
+    }
+    if at < 0 { return -1 }
+    let c = h.crumbBefore(sv, s, at, true)
     return (c >> 32) + utf16UnitsBetween(s, c & 0xFFFFFFFF, at)
 }
 
