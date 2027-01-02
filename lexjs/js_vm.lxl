@@ -362,6 +362,8 @@ pub type Vm = record {
     pub alsCtxRootIdx: int
     pub inEvalDepth: int
     pub lazySources: []str
+    pub lazyScopes: []js_compile.LazyScopeSnap
+    pub tier1NewSiteFns: []int
     pub activeFnId: int
     pub dbgFrames: []int
     pub lastExcStack: str
@@ -832,7 +834,7 @@ pub fn newVm(): Vm {
         genDidSuspend: false, genSuspendKind: 0, genResumeIp: 0, genEntryIp: 0, genEntryAcc: js_val.JS_UNDEF, genThrowOnEntry: false,
         nestedDeoptChains: [], l2DeoptDescs: [], l2DeoptWords: [], l2DeoptConsts: [], l2DeoptVobjs: [],
         moduleLoader: defaultModuleLoader, moduleResolver: defaultModuleResolver, moduleNativeHook: None, importMetaHook: None, moduleCache: newFastMap(), moduleExportsStack: [],
-        currentModuleUrl: "", curHostCallee: js_val.JS_UNDEF, lastModPromise: js_val.JS_UNDEF, alsCtxRootIdx: -1, inEvalDepth: 0, lazySources: [], activeFnId: -1, dbgFrames: [], lastExcStack: "", excFromThrow: false,
+        currentModuleUrl: "", curHostCallee: js_val.JS_UNDEF, lastModPromise: js_val.JS_UNDEF, alsCtxRootIdx: -1, inEvalDepth: 0, lazySources: [], lazyScopes: [], tier1NewSiteFns: [], activeFnId: -1, dbgFrames: [], lastExcStack: "", excFromThrow: false,
         traceErrors: os.envOr("LEXJS_TRACE_ERRORS", "") == "1", lastTrace: "", deferMicrotasks: false, microtaskLimit: 0, seenBuiltinMethGen: 0,
         valTypeofUndef: valTypeofUndef, valTypeofBool: valTypeofBool, valTypeofFn: valTypeofFn,
         symHasOwnProperty: symHasOwnProperty, symKeys: symKeys, symNodeType: symNodeType, symParentNode: symParentNode,
@@ -12465,13 +12467,27 @@ pub fn (vm: mut &Vm) materializeLazyFn(fnId: int) {
     let sIdx = vm.functions[fnId].lazySrcIdx
     let st = vm.functions[fnId].lazyStart
     let en = vm.functions[fnId].lazyEnd
+    let scopeIdx = vm.functions[fnId].lazyScopeIdx
+    let isDecl = vm.functions[fnId].lazyIsDecl
     if sIdx < 0 || sIdx >= len(vm.lazySources) {
         vm.functions[fnId].isLazy = false
         return
     }
     let srcSlice = vm.lazySources[sIdx][st..en].clone()
-    match js_compile.compileLazyFn(srcSlice, fnId, mut &vm.h, mut &vm.ics, mut &vm.functions) {
-        Ok(_) { if vm.scanFnGlobalStores(fnId) { vm.h.bumpGlobalConstEpoch() } }
+    let prevFnCount = len(vm.functions)
+    let prevUrl = vm.functions[fnId].srcUrl.clone()
+    match js_compile.compileLazyFnScoped(srcSlice, fnId, sIdx, st, scopeIdx, isDecl, mut &vm.lazyScopes, mut &vm.h, mut &vm.ics, mut &vm.functions) {
+        Ok(_) {
+            if len(&prevUrl) > 0 && len(vm.functions) > prevFnCount {
+                vm.tagFunctionsSource(prevFnCount, &prevUrl)
+            }
+            for i in prevFnCount..len(vm.functions) {
+                if vm.functions[i].protoObjOff != u32(0) {
+                    append(mut &vm.h.extraRoots, js_val.valObj(vm.functions[i].protoObjOff))
+                }
+            }
+            if vm.scanFnGlobalStores(fnId) { vm.h.bumpGlobalConstEpoch() }
+        }
         Err(msg) {
             let _ = vm.throwErr(&msg)
         }
@@ -14641,6 +14657,10 @@ fn (vm: mut &Vm) runTier0HookedCore(entryFnId: int, entryBase: int, onTier1: &fn
                                 let ctorSid = vm.ctorSchemaForClosure(cOff, targetFn)
                                 let isCustomCtor = vm.h.readInlineProp(cOff, 1) != u64(0)
                                 js_bc.recordNewSite(mut &vm.functions[fnId], ip - 1, targetFn, ctorSid, isCustomCtor)
+                                if vm.functions[fnId].tier1Compiled && !vm.functions[fnId].inT1NewSiteList {
+                                    vm.functions[fnId].inT1NewSiteList = true
+                                    append(mut &vm.tier1NewSiteFns, fnId)
+                                }
                                 vm.maybeWarmBox2dFwdCtor(cOff, targetFn, ctorSid)
                                 let cap7 = vm.functions[targetFn].ctorCap7 || vm.h.schemaNeedsCap7(ctorSid)
                                 let instOff = vm.h.allocCell(ctorSid, cap7, nullPtr(), nullPtr())
@@ -16731,20 +16751,30 @@ pub fn (vm: mut &Vm) invalidatePropAccessors(tgtOff: u32, sym: u32) {
         vm.invalidateAccessorIcs(sym)
         return
     }
-    // Brand-new accessor symbol: only scan ICs if `sym` was actually warmed, and only scan newSites if tgt is a prototype!
+    // Brand-new accessor symbol: only scan ICs if `sym` was actually warmed, and only scan Tier-1 functions that actually have newSites!
     let symWarm = vm.ics.isSymWarm(sym)
-    if !symWarm && !isProtoLike {
+    let emptySid = js_val.NO_SHAPE
+    if !symWarm {
+        for k in 0..len(vm.tier1NewSiteFns) {
+            let fi = vm.tier1NewSiteFns[k]
+            if vm.functions[fi].tier1Compiled && len(vm.functions[fi].newSites) > 0 && vm.fnNewSitesUseSym(fi, sym) {
+                vm.invalidateFnTier1(fi)
+            }
+        }
+        if len(vm.h.fwdSchemaIds) > 0 { vm.h.clearSchemaInitFns() }
         if vm.h.isSymInMega(sym) { vm.h.clearMegaCaches() }
         return
     }
-    let emptySid = js_val.NO_SHAPE
+    let icMem = vm.ics.mem
+    let symI = int(sym)
     for fi in 0..len(vm.functions) {
         var touched = false
-        if symWarm {
+        let icCnt = vm.functions[fi].icCount
+        if icCnt > 0 {
             let icBase = vm.functions[fi].icBaseOff
-            let icCnt = vm.functions[fi].icCount
+            var keyW = (icBase + 48) >> 2
             for idx in 0..icCnt {
-                if vm.ics.getKeySym(icBase, idx) == sym {
+                if js_cage.peekI32(icMem, keyW) == symI {
                     touched = true
                     for lane in 0..8 { vm.ics.setShape(icBase, idx, lane, emptySid) }
                     let oldFl = vm.ics.getFlags(icBase, idx)
@@ -16756,9 +16786,16 @@ pub fn (vm: mut &Vm) invalidatePropAccessors(tgtOff: u32, sym: u32) {
                     vm.ics.setStateFlags(icBase, idx, u16(0), newFl)
                     vm.ics.setMonoPtr(icBase, idx, u64(0))
                 }
+                keyW += 16
             }
         }
-        if vm.functions[fi].tier1Compiled && (touched || (len(vm.functions[fi].newSites) > 0 && vm.fnNewSitesUseSym(fi, sym))) {
+        if touched && vm.functions[fi].tier1Compiled {
+            vm.invalidateFnTier1(fi)
+        }
+    }
+    for k in 0..len(vm.tier1NewSiteFns) {
+        let fi = vm.tier1NewSiteFns[k]
+        if vm.functions[fi].tier1Compiled && len(vm.functions[fi].newSites) > 0 && vm.fnNewSitesUseSym(fi, sym) {
             vm.invalidateFnTier1(fi)
         }
     }
@@ -20548,12 +20585,57 @@ fn resolveModPath(baseUrl: &str, spec: &str): str {
     var out = if abs { "/" } else { "" }; for i in 0..len(parts) { if i > 0 { out += "/" }; out += parts[i] }; return origin + out
 }
 
+pub fn (vm: mut &Vm) evalCjsModule(src: str, sourceUrl: &str): Result[js_val.JsVal, str] {
+    let prevFnCount = len(vm.functions)
+    let useLazy = len(&src) >= 256
+    var newScopes: []js_compile.LazyScopeSnap = []
+    var compRes: Result[js_compile.CompileOutput, str] = Err("")
+    if useLazy {
+        let sIdx = len(vm.lazySources)
+        append(mut &vm.lazySources, src)
+        compRes = js_compile.compileCjsModuleLazy(&vm.lazySources[sIdx], sIdx, len(vm.lazyScopes), mut &newScopes, mut &vm.h, mut &vm.ics, mut &vm.functions)
+    } else {
+        compRes = js_compile.compileCjsModuleLazy(&src, -1, len(vm.lazyScopes), mut &newScopes, mut &vm.h, mut &vm.ics, mut &vm.functions)
+    }
+    var entryFnId: u32 = u32(0)
+    match compRes {
+        Ok(out) {
+            entryFnId = out.entryFnId
+            for si in 0..len(newScopes) {
+                append(mut &vm.lazyScopes, replace(mut &newScopes[si], js_compile.LazyScopeSnap{isStrict: false, isModule: false, parentSnapIdx: -1, frames: [], liveImps: []}))
+            }
+        }
+        Err(msg) { return Err(msg) }
+    }
+    vm.tagFunctionsSource(prevFnCount, sourceUrl)
+    for i in prevFnCount..len(vm.functions) {
+        if vm.functions[i].protoObjOff != u32(0) {
+            append(mut &vm.h.extraRoots, js_val.valObj(vm.functions[i].protoObjOff))
+        }
+    }
+    let cOff = vm.h.newClosure(entryFnId, js_val.JS_NULL, vm.functions[int(entryFnId)].codePtrGeneric, nullPtr(), nullPtr())
+    vm.initClosureCtor(cOff, entryFnId)
+    return Ok(js_val.valObj(cOff))
+}
+
 fn (vm: mut &Vm) runModInto(nsOff: u32, src: &str, url: &str, tagSrc: bool, isTop: bool): str {
     append(mut &vm.moduleExportsStack, nsOff); let prevUrl = vm.currentModuleUrl.clone(); vm.currentModuleUrl = url.clone()
     let prevFnCount = len(vm.functions); var errMsg = ""
     vm.lastModPromise = js_val.JS_UNDEF
-    match js_compile.compileModule(src, mut &vm.h, mut &vm.ics, mut &vm.functions) {
+    var newScopes: []js_compile.LazyScopeSnap = []
+    var compRes: Result[js_compile.CompileOutput, str] = Err("")
+    if len(src) >= 256 {
+        let sIdx = len(vm.lazySources)
+        append(mut &vm.lazySources, src.clone())
+        compRes = js_compile.compileModuleLazy(src, sIdx, len(vm.lazyScopes), mut &newScopes, mut &vm.h, mut &vm.ics, mut &vm.functions)
+    } else {
+        compRes = js_compile.compileModule(src, mut &vm.h, mut &vm.ics, mut &vm.functions)
+    }
+    match compRes {
         Ok(out) {
+            for si in 0..len(newScopes) {
+                append(mut &vm.lazyScopes, replace(mut &newScopes[si], js_compile.LazyScopeSnap{isStrict: false, isModule: false, parentSnapIdx: -1, frames: [], liveImps: []}))
+            }
             if tagSrc { vm.tagFunctionsSource(prevFnCount, url) }
             for i in prevFnCount..len(vm.functions) { if vm.functions[i].protoObjOff != u32(0) { append(mut &vm.h.extraRoots, js_val.valObj(vm.functions[i].protoObjOff)) } }
             for i in 0..len(out.hoistedFns) {
